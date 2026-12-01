@@ -38,7 +38,12 @@ services:
         max-size: "10m"
         max-file: "3"
     environment:
-      ZENOH_CONFIG_OVERRIDE: 'connect/endpoints=["tcp/${FLOWSTATE_IPC_ADDRESS:?set FLOWSTATE_IPC_ADDRESS}:17447"]'
+      # Run as a Zenoh client so the Flowstate IPC router always brokers
+      # traffic without relying on peer-to-peer failover brokering (racy in
+      # Zenoh 1.8 and removed in 1.10). Keep connect/timeout_ms=-1 so startup
+      # waits for the IPC router instead of failing immediately (the client
+      # default is timeout_ms: 0).
+      ZENOH_CONFIG_OVERRIDE: 'mode="client";connect/timeout_ms=-1;connect/endpoints=["tcp/${FLOWSTATE_IPC_ADDRESS:?set FLOWSTATE_IPC_ADDRESS}:17447"]'
     volumes:
       - /tmp:/tmp
       - /dev:/dev
