@@ -18,19 +18,30 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "sensor_msgs/msg/image.hpp"
 #include "std_msgs/msg/header.hpp"
 
 namespace flowstate_zed {
 
-// Copies and converts raw BGR8 (channels == 3) or BGRA8 (channels == 4) pixels
-// into `dst` as a tightly packed RGB8 image with `header`.
-absl::Status ConvertBgrToRgb8(const uint8_t* src, uint32_t width,
-                              uint32_t height, uint32_t src_step,
-                              size_t src_bytes, size_t channels,
-                              const std_msgs::msg::Header& header,
-                              sensor_msgs::msg::Image& dst);
+// Borrowed view of raw BGR8 or BGRA8 pixels.
+struct RawBgrImageView {
+  absl::Span<const uint8_t> data;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  // Bytes from the start of one row to the start of the next.
+  uint32_t step = 0;
+  // 3 for BGR8, 4 for BGRA8.
+  size_t channels = 0;
+};
+
+// Converts `src` into a tightly packed RGB8 image that carries `header`.
+// Returns InvalidArgument if `src.channels` is neither 3 nor 4, if `src.step`
+// is less than one row of pixels, or if `src.data` is shorter than
+// `src.step * src.height` bytes (or null when non-empty).
+absl::StatusOr<sensor_msgs::msg::Image> ConvertBgrToRgb8(
+    const RawBgrImageView& src, const std_msgs::msg::Header& header);
 
 }  // namespace flowstate_zed
 

@@ -15,28 +15,31 @@
 #include <exception>
 #include <memory>
 
+#include "absl/cleanup/cleanup.h"
 #include "flowstate_zed/spawner_node.h"
 #include "rclcpp/rclcpp.hpp"
 
 int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
+  // Declared before the node, so the node is destroyed before ROS shuts down.
+  const absl::Cleanup shutdown = []() { rclcpp::shutdown(); };
   try {
     std::shared_ptr<flowstate_zed::SpawnerNode> node =
         std::make_shared<flowstate_zed::SpawnerNode>();
     if (rclcpp::ok()) {
-      node->UpdateCameras();
-    }
-    if (rclcpp::ok()) {
-      rclcpp::spin(node);
+      // The second thread keeps /cameras/discover answering while the update
+      // timer enumerates cameras.
+      rclcpp::executors::MultiThreadedExecutor executor(
+          rclcpp::ExecutorOptions(), /*number_of_threads=*/2);
+      executor.add_node(node);
+      executor.spin();
     }
   } catch (const std::exception& e) {
     if (rclcpp::ok()) {
       RCLCPP_ERROR(rclcpp::get_logger("zed_spawner"), "Fatal error: %s",
                    e.what());
-      rclcpp::shutdown();
       return 1;
     }
   }
-  rclcpp::shutdown();
   return 0;
 }

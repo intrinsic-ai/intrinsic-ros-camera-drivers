@@ -21,18 +21,18 @@
 #include <optional>
 #include <string>
 #include <thread>
-#include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
+#include "absl/types/span.h"
 #include "flowstate_common/base_adapter_node.h"
 #include "flowstate_zed/camera_discovery.h"
 #include "flowstate_zed/frame_cache.h"
 #include "flowstate_zed/zed_parameters.h"
 #include "geometry_msgs/msg/transform.hpp"
-#include "rcl_interfaces/msg/set_parameters_result.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/camera_info.hpp"
 #include "snapshot_interfaces/srv/describe.hpp"
@@ -44,12 +44,12 @@ namespace flowstate_zed {
 // Adapts one ZED X camera to the Flowstate snapshot interface. Owns an
 // in-process Stereolabs wrapper component and receives raw frames via
 // SlImageAdapter intra-process pub/sub.
-class AdapterNode : public flowstate_common::BaseAdapterNode {
+class AdapterNode final : public flowstate_common::BaseAdapterNode {
  public:
   explicit AdapterNode(const DiscoveredCamera& camera);
   ~AdapterNode() override;
-
-  const DiscoveredCamera& GetCamera() const { return camera_; }
+  AdapterNode(const AdapterNode&) = delete;
+  AdapterNode& operator=(const AdapterNode&) = delete;
 
  private:
   // Setup.
@@ -59,8 +59,28 @@ class AdapterNode : public flowstate_common::BaseAdapterNode {
 
   // Adapter and wrapper lifecycle.
   absl::Status Main() override;
+  absl::Status RunExecutors();
   absl::Status StartWrapper() ABSL_LOCKS_EXCLUDED(wrapper_mutex_);
+  // Stops the wrapper and returns once its camera is closed, or after a
+  // timeout with a warning.
   void StopWrapper() ABSL_LOCKS_EXCLUDED(wrapper_mutex_);
+  // Body of `wrapper_thread_`: spins `wrapper` on `executor`, and marks the
+  // cache ready once the camera delivers frames and the settings written
+  // during startup are applied.
+  void SpinWrapper(rclcpp::Executor& executor, rclcpp::Node& wrapper);
+  // Applies the settings written while `wrapper` was starting, then lets
+  // SyncWrapperParameters() write to it directly. Returns false if the
+  // wrapper is stopping.
+  bool DrainPendingSettings(rclcpp::Node& wrapper)
+      ABSL_LOCKS_EXCLUDED(pending_mutex_);
+  // Body of the subscription thread: spins `executor` until `stop`.
+  void SpinSubscriptions(rclcpp::Executor& executor,
+                         const std::atomic<bool>& stop)
+      ABSL_LOCKS_EXCLUDED(drain_mutex_);
+  // Returns once the subscription thread has handled every message that was
+  // queued when this was called, or after a timeout with a warning. Returns
+  // at once if that thread is not running.
+  void DrainSubscriptions() ABSL_LOCKS_EXCLUDED(drain_mutex_);
 
   // Flowstate service handlers.
   absl::StatusOr<snapshot_interfaces::srv::Describe::Response>
@@ -69,8 +89,10 @@ class AdapterNode : public flowstate_common::BaseAdapterNode {
   BuildSnapshotResponse() override;
 
   // Dynamic parameter updates.
-  void PostSetParameters(const std::vector<rclcpp::Parameter>& parameters);
-  void SyncWrapperParameters() ABSL_LOCKS_EXCLUDED(wrapper_mutex_);
+  void PostSetParameters(absl::Span<const rclcpp::Parameter> parameters);
+  void RestartWrapper() ABSL_LOCKS_EXCLUDED(wrapper_mutex_);
+  void SyncWrapperParameters(const CameraSettings& settings)
+      ABSL_LOCKS_EXCLUDED(wrapper_mutex_);
   void ApplyVideoSettingsToWrapper(rclcpp::Node& wrapper,
                                    const CameraSettings& settings)
       ABSL_LOCKS_EXCLUDED(pending_mutex_);
@@ -78,11 +100,13 @@ class AdapterNode : public flowstate_common::BaseAdapterNode {
   const DiscoveredCamera camera_;
 
   // Lock order: NodeParameters::mutex_ (inside rclcpp) -> wrapper_mutex_ ->
-  // {pending_mutex_, FrameCache::mutex_}. `pending_mutex_`,
-  // `FrameCache::mutex_`, and `executor_mutex_` are leaf locks and never
-  // acquire another mutex.
+  // pending_mutex_. `pending_mutex_`, `drain_mutex_`, and FrameCache's own
+  // mutex are leaf locks and never acquire another mutex. `executor_mutex_`
+  // is held only around calls into FrameCache.
   absl::Mutex wrapper_mutex_;
   std::shared_ptr<rclcpp::Node> wrapper_ ABSL_GUARDED_BY(wrapper_mutex_);
+  std::shared_ptr<absl::Notification> wrapper_closed_
+      ABSL_GUARDED_BY(wrapper_mutex_);
   std::thread wrapper_thread_ ABSL_GUARDED_BY(wrapper_mutex_);
   int64_t wrapper_fps_ ABSL_GUARDED_BY(wrapper_mutex_) = 0;
   std::atomic<bool> wrapper_stop_{false};
@@ -91,11 +115,15 @@ class AdapterNode : public flowstate_common::BaseAdapterNode {
   // `wrapper_thread_` drains `pending_settings_` and sets
   // `wrapper_accepting_sync_` before advertising
   // `cache_.SetWrapperReady(true)`.
-  absl::Mutex pending_mutex_;
+  absl::Mutex pending_mutex_ ABSL_ACQUIRED_AFTER(wrapper_mutex_);
   bool wrapper_accepting_sync_ ABSL_GUARDED_BY(pending_mutex_) = false;
   std::optional<CameraSettings> pending_settings_
       ABSL_GUARDED_BY(pending_mutex_);
   StereoAutoRangeState stereo_auto_range_ ABSL_GUARDED_BY(pending_mutex_);
+
+  absl::Mutex drain_mutex_;
+  bool subscriptions_spinning_ ABSL_GUARDED_BY(drain_mutex_) = false;
+  bool drain_requested_ ABSL_GUARDED_BY(drain_mutex_) = false;
 
   absl::Mutex executor_mutex_;
   rclcpp::Executor* active_executor_ ABSL_GUARDED_BY(executor_mutex_) = nullptr;

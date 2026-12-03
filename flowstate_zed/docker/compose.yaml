@@ -28,6 +28,9 @@ services:
     runtime: nvidia
     privileged: true
     network_mode: host
+    # Run tini as PID 1 so SIGTERM ends the process promptly even while
+    # rclcpp::init() waits for the Zenoh router.
+    init: true
     restart: unless-stopped
     # A stop during camera start waits for the SDK open to finish: up to
     # 10.6 s measured, about 12.6 s computed. Docker's default is 10 s.
@@ -48,6 +51,6 @@ services:
       - /tmp:/tmp
       - /dev:/dev
       - /var/nvidia/nvcam/settings/:/var/nvidia/nvcam/settings/
-      - /etc/systemd/system/zed_x_daemon.service:/etc/systemd/system/zed_x_daemon.service
+      - /etc/systemd/system/zed_x_daemon.service:/etc/systemd/system/zed_x_daemon.service:ro
       - /usr/local/zed/resources/:/usr/local/zed/resources/
       - /usr/local/zed/settings/:/usr/local/zed/settings/

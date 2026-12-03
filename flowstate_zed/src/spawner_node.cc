@@ -36,8 +36,9 @@ namespace flowstate_zed {
 namespace {
 
 constexpr std::chrono::milliseconds kSleepStep(100);
-constexpr std::chrono::seconds kUpdatePeriod(10);
-constexpr std::chrono::milliseconds kRespawnCooldown(2000);
+constexpr std::chrono::seconds kUpdatePeriod(1);
+// Time left to the camera between an adapter's exit and its replacement.
+constexpr std::chrono::seconds kRespawnCooldown(2);
 
 // Sleeps for `duration` in small steps so SIGTERM ends waits promptly.
 bool SleepWhileOk(std::chrono::milliseconds duration) {
@@ -64,35 +65,45 @@ CameraModel ToCameraModel(sl::MODEL model) {
   }
 }
 
+// Appends the supported `devices` to `out`. Unsupported ones are skipped, with
+// a warning if `warn_unsupported`.
 void AppendRawDevices(const std::vector<sl::DeviceProperties>& devices,
+                      bool warn_unsupported, const rclcpp::Logger& logger,
                       std::vector<RawDevice>& out) {
   for (const sl::DeviceProperties& device : devices) {
+    const CameraModel model = ToCameraModel(device.camera_model);
+    if (model == CameraModel::kUnsupported) {
+      if (warn_unsupported) {
+        RCLCPP_WARN(logger, "Ignoring unsupported camera %u (%s)",
+                    device.serial_number,
+                    sl::toString(device.camera_model).c_str());
+      }
+      continue;
+    }
     out.push_back({
         .serial_number = device.serial_number,
-        .model = ToCameraModel(device.camera_model),
+        .model = model,
         .available = device.camera_state == sl::CAMERA_STATE::AVAILABLE,
-        .model_label = sl::toString(device.camera_model).c_str(),
     });
   }
 }
 
-std::vector<DiscoveredCamera> EnumerateCameras(const rclcpp::Logger& logger) {
+std::vector<DiscoveredCamera> EnumerateCameras(const rclcpp::Logger& logger,
+                                               bool allow_gmsl_reset) {
   const auto enumerate_pass = [&logger](int attempt) -> DiscoveryPass {
+    const bool warn_unsupported = attempt == 0;
     std::vector<RawDevice> raw_devices;
-    AppendRawDevices(sl::Camera::getDeviceList(), raw_devices);
+    AppendRawDevices(sl::Camera::getDeviceList(), warn_unsupported, logger,
+                     raw_devices);
     if (!rclcpp::ok()) return {};
-    AppendRawDevices(sl::CameraOne::getDeviceList(), raw_devices);
+    AppendRawDevices(sl::CameraOne::getDeviceList(), warn_unsupported, logger,
+                     raw_devices);
     if (!rclcpp::ok()) return {};
-    const auto log_unsupported = [&logger, attempt](const RawDevice& device) {
-      if (attempt == 0) {
-        RCLCPP_WARN(logger, "Ignoring unsupported camera %u (%s)",
-                    device.serial_number, device.model_label.c_str());
-      }
-    };
-    return CollectSupportedDevices(raw_devices, log_unsupported);
+    return CollectSupportedDevices(raw_devices);
   };
 
-  const auto reboot_gmsl = [&logger]() {
+  const auto reboot_gmsl = [&logger, allow_gmsl_reset]() {
+    if (!allow_gmsl_reset) return;
     RCLCPP_WARN(logger,
                 "GMSL camera unavailable or missing at startup; resetting "
                 "Argus via ZEDX_Daemon");
@@ -102,11 +113,14 @@ std::vector<DiscoveredCamera> EnumerateCameras(const rclcpp::Logger& logger) {
     }
   };
 
-  std::vector<DiscoveredCamera> cameras = SettleDevices(
-      enumerate_pass, reboot_gmsl, SleepWhileOk, []() { return rclcpp::ok(); });
+  std::vector<DiscoveredCamera> cameras =
+      SettleDevices({.enumerate_pass = enumerate_pass,
+                     .reboot_gmsl = reboot_gmsl,
+                     .sleep_while_ok = SleepWhileOk,
+                     .is_ok = []() { return rclcpp::ok(); }});
   if (!rclcpp::ok()) return {};
   if (cameras.empty()) {
-    RCLCPP_ERROR(logger, "No ZED X cameras found");
+    RCLCPP_ERROR(logger, "No ZED X cameras found. Will look again.");
     return cameras;
   }
   for (const DiscoveredCamera& camera : cameras) {
@@ -118,8 +132,7 @@ std::vector<DiscoveredCamera> EnumerateCameras(const rclcpp::Logger& logger) {
 
 }  // namespace
 
-SpawnerNode::SpawnerNode()
-    : rclcpp::Node("zed_spawner"), cameras_(EnumerateCameras(get_logger())) {
+SpawnerNode::SpawnerNode() : rclcpp::Node("zed_spawner") {
   using snapshot_interfaces::srv::Discover;
   discover_service_ = create_service<Discover>(
       "/cameras/discover",
@@ -128,6 +141,8 @@ SpawnerNode::SpawnerNode()
              std::shared_ptr<Discover::Response> response) {
         RCLCPP_INFO_ONCE(get_logger(),
                          "Discover service called (logging once)");
+        absl::MutexLock lock(&nodes_mutex_);
+        response->cameras.reserve(cameras_.size());
         for (const DiscoveredCamera& discovered : cameras_) {
           snapshot_interfaces::msg::DiscoveredCamera camera;
           camera.driver_type = discovered.driver_type;
@@ -136,7 +151,10 @@ SpawnerNode::SpawnerNode()
         }
         response->success = true;
       });
-  timer_ = create_wall_timer(kUpdatePeriod, [this]() { UpdateCameras(); });
+  update_group_ =
+      create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  timer_ = create_wall_timer(
+      kUpdatePeriod, [this]() { UpdateCameras(); }, update_group_);
 }
 
 SpawnerNode::~SpawnerNode() {
@@ -151,42 +169,68 @@ SpawnerNode::~SpawnerNode() {
   RCLCPP_INFO(get_logger(), "Camera SpawnerNode shutdown complete");
 }
 
-void SpawnerNode::UpdateCameras() {
-  std::vector<std::shared_ptr<AdapterNode>> exited;
+bool SpawnerNode::EnsureCamerasDiscovered() {
+  bool enumerate = false;
+  bool allow_gmsl_reset = false;
   {
     absl::MutexLock lock(&nodes_mutex_);
-    for (auto it = spawned_nodes_.begin(); it != spawned_nodes_.end();) {
-      if ((*it)->HasExitedThread()) {
-        RCLCPP_INFO(get_logger(), "Camera %s thread exited. Removing node.",
-                    (*it)->GetSerial().c_str());
-        exited.push_back(std::move(*it));
-        it = spawned_nodes_.erase(it);
-      } else {
-        ++it;
-      }
+    enumerate = cameras_.empty();
+    if (enumerate) {
+      allow_gmsl_reset = !enumeration_attempted_;
+      enumeration_attempted_ = true;
     }
   }
-  for (std::shared_ptr<AdapterNode>& node : exited) {
-    node.reset();
-    if (!SleepWhileOk(kRespawnCooldown)) return;
-  }
-  if (!rclcpp::ok()) return;
+  if (!enumerate) return true;
+  // No camera is known, so no capture is running that this could disturb.
+  std::vector<DiscoveredCamera> found =
+      EnumerateCameras(get_logger(), allow_gmsl_reset);
+  if (found.empty()) return false;
+  absl::MutexLock lock(&nodes_mutex_);
+  cameras_ = std::move(found);
+  return true;
+}
 
+std::vector<DiscoveredCamera> SpawnerNode::ReapExitedAndCollectMissing() {
+  std::vector<std::shared_ptr<AdapterNode>> exited;
   std::vector<DiscoveredCamera> to_spawn;
   {
     absl::MutexLock lock(&nodes_mutex_);
+    const std::chrono::steady_clock::time_point now =
+        std::chrono::steady_clock::now();
+    for (auto it = spawned_nodes_.begin(); it != spawned_nodes_.end();) {
+      if (!(*it)->HasExitedThread()) {
+        ++it;
+        continue;
+      }
+      const std::string serial = (*it)->GetSerial();
+      RCLCPP_INFO(get_logger(), "Camera %s thread exited. Removing node.",
+                  serial.c_str());
+      respawn_after_[serial] = now + kRespawnCooldown;
+      exited.push_back(std::move(*it));
+      it = spawned_nodes_.erase(it);
+    }
     for (const DiscoveredCamera& camera : cameras_) {
-      const bool already_spawned = std::ranges::any_of(
+      const bool spawned = std::ranges::any_of(
           spawned_nodes_, [&camera](const std::shared_ptr<AdapterNode>& node) {
             return node->GetSerial() == camera.serial;
           });
-      if (!already_spawned) {
+      const auto cooldown = respawn_after_.find(camera.serial);
+      const bool cooling_down =
+          cooldown != respawn_after_.end() && now < cooldown->second;
+      if (!spawned && !cooling_down) {
         to_spawn.push_back(camera);
       }
     }
   }
+  // Destroying an adapter joins its thread: not under the lock.
+  exited.clear();
+  return to_spawn;
+}
 
-  for (const DiscoveredCamera& camera : to_spawn) {
+void SpawnerNode::UpdateCameras() {
+  if (!rclcpp::ok() || !EnsureCamerasDiscovered()) return;
+
+  for (const DiscoveredCamera& camera : ReapExitedAndCollectMissing()) {
     if (!rclcpp::ok()) return;
     RCLCPP_INFO(get_logger(), "Spawning adapter for %s camera %s",
                 camera.driver_type.c_str(), camera.serial.c_str());

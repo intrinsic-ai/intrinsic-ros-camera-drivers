@@ -12,14 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// The adapter's ROS parameters, the camera settings they map to, and the
+// wrapper parameters and node options built from those settings.
+
 #ifndef FLOWSTATE_ZED_ZED_PARAMETERS_H_
 #define FLOWSTATE_ZED_ZED_PARAMETERS_H_
 
 #include <cstdint>
-#include <functional>
 #include <string>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "flowstate_zed/camera_discovery.h"
@@ -95,49 +98,83 @@ struct CameraSettings {
   int64_t saturation = kSaturationDefault;
   int64_t sharpness = kSharpnessDefault;
   int64_t denoising = kDenoisingDefault;
+
+  bool operator==(const CameraSettings&) const = default;
 };
 
-// Tracks stereo (ZedCamera) auto-exposure range alternation. ZedCamera skips
-// setCameraSettings() when getCameraSettings(AUTO_*_RANGE) equals the target
-// range, which happens when returning to auto after locking manual [x, x].
-// Alternating the upper bound by 1 unit on each manual -> auto transition
-// forces the SDK write.
-struct StereoAutoRangeState {
-  bool last_auto_exposure = true;
-  bool trim_auto_range_max = false;
-
-  bool Advance(bool auto_exposure);
+// Upper bound choice for stereo (ZedCamera) automatic exposure/gain ranges.
+// ZedCamera skips setCameraSettings() when the SDK's cached range equals the
+// target, so alternating between kFull and kTrimmed (1 unit lower) on manual ->
+// auto transitions forces the SDK write. Has no effect on mono wrappers.
+enum class AutoRangeBound {
+  kFull,
+  kTrimmed,
 };
 
-int64_t SecondsToMicroseconds(double seconds);
-int64_t DecibelsToMillidecibels(double decibels);
+// Tracks stereo (ZedCamera) auto-exposure range alternation across manual ->
+// auto transitions.
+class StereoAutoRangeState {
+ public:
+  // Records the mode a new wrapper starts in. Does not change bound().
+  void Reset(bool auto_exposure) { last_auto_exposure_ = auto_exposure; }
 
-bool HasParameter(absl::Span<const rclcpp::Parameter> parameters,
-                  absl::string_view name);
+  // Records a switch to `auto_exposure` and flips bound() if the switch is
+  // from manual to automatic. Returns bound().
+  AutoRangeBound Advance(bool auto_exposure);
 
+  // Current upper-bound mode for stereo automatic ranges.
+  [[nodiscard]] AutoRangeBound bound() const { return bound_; }
+
+ private:
+  bool last_auto_exposure_ = true;
+  AutoRangeBound bound_ = AutoRangeBound::kFull;
+};
+
+// Round to the nearest integer unit.
+[[nodiscard]] int64_t SecondsToMicroseconds(double seconds);
+[[nodiscard]] int64_t DecibelsToMillidecibels(double decibels);
+
+// Returns true if `parameters` holds a parameter called `name`.
+[[nodiscard]] bool HasParameter(absl::Span<const rclcpp::Parameter> parameters,
+                                absl::string_view name);
+
+// Declares the adapter's twelve parameters on `node` with their defaults and
+// ranges.
 void DeclareAdapterParameters(rclcpp::Node& node);
 
-CameraSettings ReadCameraSettings(const rclcpp::Node& node);
+// Reads the parameters declared by DeclareAdapterParameters() from `node` in
+// one atomic snapshot.
+[[nodiscard]] CameraSettings ReadCameraSettings(const rclcpp::Node& node);
 
-rcl_interfaces::msg::SetParametersResult ValidateCameraParameters(
+// Rejects what the parameter descriptors cannot: an `fps` other than 15, 30
+// or 60, and a non-finite `fps`, `exposure` or `gain`. Range checks are left
+// to the descriptors.
+[[nodiscard]] rcl_interfaces::msg::SetParametersResult ValidateCameraParameters(
     absl::Span<const rclcpp::Parameter> parameters);
 
-bool RequiresWrapperRestart(absl::Span<const rclcpp::Parameter> changed,
-                            int64_t running_fps, int64_t target_fps);
-
-std::vector<rclcpp::Parameter> BuildWrapperVideoParameters(
+// Returns the wrapper's `video.*` parameters that put `settings` into effect.
+// A mono wrapper takes exposure and gain as an automatic flag plus a manual
+// value; a stereo wrapper takes them as a range, which is collapsed to
+// [x, x] for a manual value. `auto_range_bound` controls whether stereo
+// automatic ranges lower their upper bounds by one unit (see AutoRangeBound)
+// and has no effect on a mono wrapper.
+[[nodiscard]] std::vector<rclcpp::Parameter> BuildWrapperVideoParameters(
     const CameraSettings& settings, bool stereo,
-    bool trim_auto_range_max = false);
+    AutoRangeBound auto_range_bound = AutoRangeBound::kFull);
 
 // Filters `desired` to parameters whose values differ from `get_current(name)`.
-std::vector<rclcpp::Parameter> DiffWrapperParameters(
+[[nodiscard]] std::vector<rclcpp::Parameter> DiffWrapperParameters(
     absl::Span<const rclcpp::Parameter> desired,
-    const std::function<rclcpp::ParameterValue(const std::string&)>&
-        get_current);
+    absl::FunctionRef<rclcpp::ParameterValue(const std::string&)> get_current);
 
-rclcpp::NodeOptions BuildWrapperOptions(const DiscoveredCamera& camera,
-                                        const CameraSettings& settings,
-                                        bool trim_auto_range_max = false);
+// Returns the node options for the wrapper component of `camera`: the
+// namespace `/zed/camera_<serial>` and node name kWrapperNodeName, the fixed
+// capture and publishing configuration, the frame rate `settings.fps`, and
+// the BuildWrapperVideoParameters() values (passing `auto_range_bound` through)
+// as parameter overrides.
+[[nodiscard]] rclcpp::NodeOptions BuildWrapperOptions(
+    const DiscoveredCamera& camera, const CameraSettings& settings,
+    AutoRangeBound auto_range_bound = AutoRangeBound::kFull);
 
 }  // namespace flowstate_zed
 

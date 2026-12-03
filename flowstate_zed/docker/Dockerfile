@@ -70,7 +70,7 @@ RUN . /opt/ros/jazzy/setup.sh \
     && colcon build --merge-install \
         --packages-up-to rmw_zenoh_cpp snapshot_interfaces abseil_cpp_vendor zed_components \
         --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
-    && rm -rf build log src
+    && rm -rf build log src /root/.cargo
 
 WORKDIR /opt/ros/overlay
 COPY src/intrinsic-ros-camera-drivers src/intrinsic-ros-camera-drivers

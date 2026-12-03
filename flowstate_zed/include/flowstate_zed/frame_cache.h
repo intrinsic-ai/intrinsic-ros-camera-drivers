@@ -15,7 +15,8 @@
 #ifndef FLOWSTATE_ZED_FRAME_CACHE_H_
 #define FLOWSTATE_ZED_FRAME_CACHE_H_
 
-#include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -31,43 +32,62 @@
 
 namespace flowstate_zed {
 
-// Thread-safe cache for raw camera frames, CameraInfo, restart stamp-gating,
-// stereo timestamp matching, and liveness tracking.
+// Thread-safe cache for raw camera frames, CameraInfo, restart gating, stereo
+// timestamp matching, and liveness tracking.
 //
-// Frames are moved out on snapshot (O(1) pointer move under lock), while
-// `last_left_stamp_` is preserved so back-to-back snapshots still wait for a
-// strictly newer frame.
+// Frames are moved out on snapshot (O(1) pointer move under lock), while a
+// monotonic `left_seq_` counter ensures back-to-back snapshots wait for a newer
+// frame even if the wall clock steps backward.
+//
+// Stereo pairing compares ROS message stamps. Freshness uses `left_seq_` and
+// liveness uses the steady clock, so a wall-clock step neither stalls snapshots
+// nor triggers false silence timeouts.
 template <typename FrameT>
 class FrameCache {
  public:
+  using SteadyTime = std::chrono::steady_clock::time_point;
+  using SteadyDuration = std::chrono::steady_clock::duration;
+
   struct DescribeData {
     sensor_msgs::msg::CameraInfo left_info;
+    // Populated for a stereo cache only.
     std::optional<sensor_msgs::msg::CameraInfo> right_info;
   };
 
+  struct SensorFrame {
+    std::unique_ptr<FrameT> frame;
+    sensor_msgs::msg::CameraInfo info;
+  };
+
   struct SnapshotData {
-    std::unique_ptr<FrameT> left_frame;
-    rclcpp::Time left_stamp;
-    sensor_msgs::msg::CameraInfo left_info;
-    std::unique_ptr<FrameT> right_frame;
-    sensor_msgs::msg::CameraInfo right_info;
+    SensorFrame left;
+    rclcpp::Time stamp;
+    // Populated for a stereo cache only.
+    std::optional<SensorFrame> right;
   };
 
   explicit FrameCache(bool stereo) : stereo_(stereo) {}
+  FrameCache(const FrameCache&) = delete;
+  FrameCache& operator=(const FrameCache&) = delete;
 
   void OnLeftImage(std::unique_ptr<FrameT> frame, const rclcpp::Time& stamp,
-                   const rclcpp::Time& received_at) {
+                   SteadyTime received_at) {
+    // Destroy any replaced frame after releasing mutex_.
+    std::optional<StampedFrame> discarded;
     absl::MutexLock lock(&mutex_);
-    if (!AcceptStampLocked(stamp)) return;
-    left_frame_ = StampedFrame{std::move(frame), stamp};
-    last_left_stamp_ = stamp;
+    if (restarting_) return;
+    discarded =
+        std::exchange(left_frame_, StampedFrame{std::move(frame), stamp});
+    ++left_seq_;
     last_left_received_at_ = received_at;
   }
 
   void OnRightImage(std::unique_ptr<FrameT> frame, const rclcpp::Time& stamp) {
+    std::optional<StampedFrame> discarded;
     absl::MutexLock lock(&mutex_);
-    if (!AcceptStampLocked(stamp)) return;
-    right_frame_ = StampedFrame{std::move(frame), stamp};
+    if (restarting_) return;
+    discarded =
+        std::exchange(right_frame_, StampedFrame{std::move(frame), stamp});
   }
 
   void OnLeftInfo(std::unique_ptr<sensor_msgs::msg::CameraInfo> info) {
@@ -80,33 +100,28 @@ class FrameCache {
     right_info_ = std::move(info);
   }
 
-  void ResetLivenessClock(const rclcpp::Time& now) {
+  void ResetLivenessClock(SteadyTime now) {
     absl::MutexLock lock(&mutex_);
     last_left_received_at_ = now;
   }
 
-  // Starts a wrapper restart: marks restarting so incoming pre-restart frames
-  // advance `min_valid_stamp_` and are dropped, clears cached frames, and
-  // preserves CameraInfo so Describe stays responsive.
+  // Starts a wrapper restart: drops incoming frames until EndRestart(), clears
+  // cached frames, resets the post-restart sequence baseline, and preserves
+  // CameraInfo so Describe stays responsive.
   void BeginRestart() {
+    std::optional<StampedFrame> discarded_left;
+    std::optional<StampedFrame> discarded_right;
     absl::MutexLock lock(&mutex_);
     restarting_ = true;
     wrapper_ready_ = false;
-    if (left_frame_) {
-      AdvanceMinValidStampLocked(left_frame_->stamp);
-      left_frame_.reset();
-    }
-    if (right_frame_) {
-      AdvanceMinValidStampLocked(right_frame_->stamp);
-      right_frame_.reset();
-    }
-    if (last_left_stamp_) {
-      AdvanceMinValidStampLocked(*last_left_stamp_);
-      last_left_stamp_.reset();
-    }
+    restart_seq_ = left_seq_;
+    discarded_left = std::exchange(left_frame_, std::nullopt);
+    discarded_right = std::exchange(right_frame_, std::nullopt);
   }
 
-  void EndRestart(const rclcpp::Time& now) {
+  // Ends a wrapper restart: accepts incoming frames again and restarts the
+  // liveness clock at `now`.
+  void EndRestart(SteadyTime now) {
     absl::MutexLock lock(&mutex_);
     last_left_received_at_ = now;
     restarting_ = false;
@@ -117,24 +132,20 @@ class FrameCache {
     wrapper_ready_ = ready;
   }
 
-  bool IsWrapperReady() const {
-    absl::MutexLock lock(&mutex_);
-    return wrapper_ready_;
-  }
-
+  // Wakes every waiter. All later waits fail at once.
   void RequestStop() {
     absl::MutexLock lock(&mutex_);
     stop_requested_ = true;
   }
 
-  bool IsStopRequested() const {
+  [[nodiscard]] bool IsStopRequested() const {
     absl::MutexLock lock(&mutex_);
     return stop_requested_;
   }
 
   // Returns true once at least one valid frame (or stamp-matched stereo pair)
   // and matching CameraInfo have arrived.
-  bool HasFirstFrame() const {
+  [[nodiscard]] bool HasFirstFrame() const {
     absl::MutexLock lock(&mutex_);
     if (!left_frame_ || !left_info_) return false;
     if (!stereo_) return true;
@@ -142,20 +153,26 @@ class FrameCache {
            left_frame_->stamp == right_frame_->stamp;
   }
 
-  // Returns true if no color frame has arrived for more than `timeout` while
-  // not restarting.
-  bool IsSilent(const rclcpp::Time& now, const rclcpp::Duration& timeout,
-                rclcpp::Duration* silent_for = nullptr) const {
+  // If no color frame has arrived for more than `stream_timeout` (or
+  // `startup_timeout` before the first frame after startup or a restart) while
+  // not restarting, returns the elapsed silence duration; otherwise nullopt.
+  [[nodiscard]] std::optional<SteadyDuration> SilentFor(
+      SteadyTime now, SteadyDuration stream_timeout,
+      SteadyDuration startup_timeout) const {
     absl::MutexLock lock(&mutex_);
-    if (restarting_ || !last_left_received_at_) return false;
-    const rclcpp::Duration elapsed = now - *last_left_received_at_;
-    if (silent_for != nullptr) {
-      *silent_for = elapsed;
-    }
-    return elapsed > timeout;
+    if (restarting_ || !last_left_received_at_) return std::nullopt;
+    const SteadyDuration limit =
+        left_seq_ > restart_seq_ ? stream_timeout : startup_timeout;
+    const SteadyDuration elapsed = now - *last_left_received_at_;
+    if (elapsed <= limit) return std::nullopt;
+    return elapsed;
   }
 
-  absl::StatusOr<DescribeData> WaitForCameraInfo(absl::Duration deadline) {
+  // Waits up to `deadline` for CameraInfo of every sensor and returns copies.
+  // Fails with Unavailable on timeout or once a stop is requested. CameraInfo
+  // survives a restart, so this does not wait for the wrapper to be ready.
+  absl::StatusOr<DescribeData> WaitForCameraInfo(
+      absl::Duration deadline) const {
     absl::MutexLock lock(&mutex_);
     const auto has_info = [this]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
       return stop_requested_ ||
@@ -178,28 +195,31 @@ class FrameCache {
   }
 
   // Waits for a frame (or stamp-matched stereo pair) strictly newer than the
-  // last frame seen before the call, then moves the frame(s) out.
+  // last frame received before the call, then moves the frame(s) out. Waits up
+  // to `image_deadline` if a ready wrapper had already delivered a frame since
+  // startup or the last restart, and up to `startup_deadline` otherwise. Fails
+  // with DeadlineExceeded on timeout and with Unavailable once a stop is
+  // requested.
   absl::StatusOr<SnapshotData> WaitAndTakeSnapshot(
       absl::Duration image_deadline, absl::Duration startup_deadline) {
     absl::MutexLock lock(&mutex_);
-    std::optional<rclcpp::Time> stamp_at_call;
-    if (!restarting_ && wrapper_ready_ && last_left_stamp_) {
-      stamp_at_call = last_left_stamp_;
+    std::optional<uint64_t> seq_at_call;
+    if (!restarting_ && wrapper_ready_ && left_seq_ > restart_seq_) {
+      seq_at_call = left_seq_;
     }
     const absl::Duration deadline =
-        stamp_at_call ? image_deadline : startup_deadline;
-    const auto fresh = [this,
-                        stamp_at_call]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
-      if (stop_requested_) return true;
-      if (restarting_ || !wrapper_ready_) return false;
-      if (!left_frame_ || !left_info_) return false;
-      if (stamp_at_call && left_frame_->stamp <= *stamp_at_call) {
-        return false;
-      }
-      if (!stereo_) return true;
-      return right_frame_ && right_info_ &&
-             left_frame_->stamp == right_frame_->stamp;
-    };
+        seq_at_call ? image_deadline : startup_deadline;
+    const auto fresh = [this, seq_at_call]()
+                           ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+                             if (stop_requested_) return true;
+                             if (restarting_ || !wrapper_ready_) return false;
+                             if (!left_frame_ || !left_info_) return false;
+                             if (seq_at_call && left_seq_ <= *seq_at_call)
+                               return false;
+                             if (!stereo_) return true;
+                             return right_frame_ && right_info_ &&
+                                    left_frame_->stamp == right_frame_->stamp;
+                           };
     const bool ready =
         mutex_.AwaitWithTimeout(absl::Condition(&fresh), deadline);
     if (stop_requested_) {
@@ -211,15 +231,17 @@ class FrameCache {
     }
 
     SnapshotData out;
-    out.left_frame = std::move(left_frame_->frame);
-    out.left_stamp = left_frame_->stamp;
-    out.left_info = *left_info_;
-    out.left_info.header.stamp = out.left_stamp;
+    out.stamp = left_frame_->stamp;
+    out.left.frame = std::move(left_frame_->frame);
+    out.left.info = *left_info_;
+    out.left.info.header.stamp = out.stamp;
     left_frame_.reset();
     if (stereo_) {
-      out.right_frame = std::move(right_frame_->frame);
-      out.right_info = *right_info_;
-      out.right_info.header.stamp = out.left_stamp;
+      SensorFrame right;
+      right.frame = std::move(right_frame_->frame);
+      right.info = *right_info_;
+      right.info.header.stamp = out.stamp;
+      out.right = std::move(right);
       right_frame_.reset();
     }
     return out;
@@ -231,35 +253,17 @@ class FrameCache {
     rclcpp::Time stamp;
   };
 
-  void AdvanceMinValidStampLocked(const rclcpp::Time& stamp)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
-    min_valid_stamp_ =
-        min_valid_stamp_ ? std::max(*min_valid_stamp_, stamp) : stamp;
-  }
-
-  bool AcceptStampLocked(const rclcpp::Time& stamp)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
-    if (restarting_) {
-      AdvanceMinValidStampLocked(stamp);
-      return false;
-    }
-    if (min_valid_stamp_ && stamp <= *min_valid_stamp_) {
-      return false;
-    }
-    return true;
-  }
-
   const bool stereo_;
   mutable absl::Mutex mutex_;
   std::optional<StampedFrame> left_frame_ ABSL_GUARDED_BY(mutex_);
   std::optional<StampedFrame> right_frame_ ABSL_GUARDED_BY(mutex_);
-  std::optional<rclcpp::Time> last_left_stamp_ ABSL_GUARDED_BY(mutex_);
-  std::optional<rclcpp::Time> last_left_received_at_ ABSL_GUARDED_BY(mutex_);
+  uint64_t left_seq_ ABSL_GUARDED_BY(mutex_) = 0;
+  uint64_t restart_seq_ ABSL_GUARDED_BY(mutex_) = 0;
+  std::optional<SteadyTime> last_left_received_at_ ABSL_GUARDED_BY(mutex_);
   std::unique_ptr<sensor_msgs::msg::CameraInfo> left_info_
       ABSL_GUARDED_BY(mutex_);
   std::unique_ptr<sensor_msgs::msg::CameraInfo> right_info_
       ABSL_GUARDED_BY(mutex_);
-  std::optional<rclcpp::Time> min_valid_stamp_ ABSL_GUARDED_BY(mutex_);
   bool wrapper_ready_ ABSL_GUARDED_BY(mutex_) = false;
   bool restarting_ ABSL_GUARDED_BY(mutex_) = false;
   bool stop_requested_ ABSL_GUARDED_BY(mutex_) = false;

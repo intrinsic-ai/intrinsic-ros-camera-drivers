@@ -15,12 +15,14 @@
 #include "flowstate_zed/camera_discovery.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -55,16 +57,13 @@ std::optional<DiscoveredCamera> ClassifyDevice(const RawDevice& device) {
   return std::nullopt;
 }
 
-DiscoveryPass CollectSupportedDevices(
-    absl::Span<const RawDevice> devices,
-    const std::function<void(const RawDevice&)>& on_unsupported) {
+DiscoveryPass CollectSupportedDevices(absl::Span<const RawDevice> devices) {
   DiscoveryPass pass;
   for (const RawDevice& device : devices) {
     std::optional<DiscoveredCamera> camera = ClassifyDevice(device);
-    if (!camera) {
-      if (on_unsupported) {
-        on_unsupported(device);
-      }
+    if (!camera) continue;
+    if (device.serial_number == 0) {
+      pass.any_unavailable = true;
       continue;
     }
     if (!device.available) {
@@ -81,62 +80,94 @@ DiscoveryPass CollectSupportedDevices(
   return pass;
 }
 
-std::vector<DiscoveredCamera> SettleDevices(
-    const std::function<DiscoveryPass(int attempt)>& enumerate_pass,
-    const std::function<void()>& reboot_gmsl,
-    const std::function<bool(std::chrono::milliseconds)>& sleep_while_ok,
-    const std::function<bool()>& is_ok, const SettleConfig& config) {
-  std::vector<DiscoveredCamera> best_partial;
+namespace {
+
+struct FallbackPass {
+  std::vector<DiscoveredCamera> cameras;
+  bool all_available = false;
+
+  void Update(std::vector<DiscoveredCamera> candidate, bool ready) {
+    if (candidate.empty()) return;
+    const bool better =
+        ready != all_available ? ready : candidate.size() >= cameras.size();
+    if (!better) return;
+    cameras = std::move(candidate);
+    all_available = ready;
+  }
+
+  void Clear() {
+    cameras.clear();
+    all_available = false;
+  }
+};
+
+bool PrepareNextAttempt(bool ready, bool* reset_attempted,
+                        FallbackPass* fallback,
+                        const SettleCallbacks& callbacks,
+                        const SettleConfig& config) {
+  if (!ready && !*reset_attempted) {
+    *reset_attempted = true;
+    callbacks.reboot_gmsl();
+    fallback->Clear();
+  }
+  return callbacks.sleep_while_ok(ready ? config.settle_delay
+                                        : config.retry_delay);
+}
+
+}  // namespace
+
+std::vector<DiscoveredCamera> SettleDevices(const SettleCallbacks& callbacks,
+                                            const SettleConfig& config) {
+  FallbackPass fallback;
   std::optional<size_t> stable_ready_count;
   bool reset_attempted = false;
 
-  for (int attempt = 0; attempt < config.max_attempts && is_ok(); ++attempt) {
-    if (attempt > 0) {
-      const std::chrono::milliseconds delay = stable_ready_count.has_value()
-                                                  ? config.settle_delay
-                                                  : config.retry_delay;
-      if (!sleep_while_ok(delay)) return {};
+  for (int attempt = 0; attempt < config.max_attempts && callbacks.is_ok();
+       ++attempt) {
+    DiscoveryPass pass = callbacks.enumerate_pass(attempt);
+    if (!callbacks.is_ok()) return {};
+
+    const bool ready = !pass.cameras.empty() && !pass.any_unavailable;
+    if (ready && stable_ready_count == pass.cameras.size()) {
+      return pass.cameras;
     }
 
-    DiscoveryPass pass = enumerate_pass(attempt);
-    if (!is_ok()) return {};
+    const size_t camera_count = pass.cameras.size();
+    fallback.Update(std::move(pass.cameras), ready);
+    stable_ready_count =
+        ready ? std::optional<size_t>(camera_count) : std::nullopt;
 
-    if (pass.cameras.size() >= best_partial.size() && !pass.cameras.empty()) {
-      best_partial = pass.cameras;
-    }
-
-    if (!pass.cameras.empty() && !pass.any_unavailable) {
-      if (stable_ready_count == pass.cameras.size()) {
-        return pass.cameras;
-      }
-      stable_ready_count = pass.cameras.size();
-      continue;
-    }
-
-    stable_ready_count.reset();
-    if (!reset_attempted && is_ok()) {
-      reset_attempted = true;
-      reboot_gmsl();
+    if (attempt + 1 >= config.max_attempts) break;
+    if (!PrepareNextAttempt(ready, &reset_attempted, &fallback, callbacks,
+                            config)) {
+      return {};
     }
   }
-  if (!is_ok()) return {};
-  return best_partial;
+  if (!callbacks.is_ok()) return {};
+  return fallback.cameras;
 }
 
-std::string ColorImageTopic(absl::string_view serial, bool stereo) {
-  return absl::StrCat("/zed/camera_", serial, "/", kWrapperNodeName,
-                      stereo ? "/left" : "/rgb", "/color/raw/image");
+std::string WrapperNamespace(const DiscoveredCamera& camera) {
+  return absl::StrCat("/zed/camera_", camera.serial);
 }
 
-std::string RightImageTopic(absl::string_view serial) {
-  return absl::StrCat("/zed/camera_", serial, "/", kWrapperNodeName,
+std::string ColorImageTopic(const DiscoveredCamera& camera) {
+  return absl::StrCat(WrapperNamespace(camera), "/", kWrapperNodeName,
+                      camera.stereo ? "/left" : "/rgb", "/color/raw/image");
+}
+
+std::string RightImageTopic(const DiscoveredCamera& camera) {
+  return absl::StrCat(WrapperNamespace(camera), "/", kWrapperNodeName,
                       "/right/color/raw/image");
 }
 
 std::string InfoTopic(absl::string_view image_topic) {
   // ".../raw/image" -> ".../raw/camera_info".
-  return absl::StrCat(image_topic.substr(0, image_topic.rfind('/')),
-                      "/camera_info");
+  const size_t slash = image_topic.rfind('/');
+  if (slash == absl::string_view::npos) {
+    return "camera_info";
+  }
+  return absl::StrCat(image_topic.substr(0, slash), "/camera_info");
 }
 
 }  // namespace flowstate_zed

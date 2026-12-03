@@ -12,16 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SDK-free camera discovery: classifies the devices the ZED SDK enumerates,
+// settles the device list over several enumeration passes, and names the
+// wrapper's topics.
+
 #ifndef FLOWSTATE_ZED_CAMERA_DISCOVERY_H_
 #define FLOWSTATE_ZED_CAMERA_DISCOVERY_H_
 
 #include <chrono>
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 
@@ -42,7 +46,6 @@ struct RawDevice {
   uint32_t serial_number = 0;
   CameraModel model = CameraModel::kUnsupported;
   bool available = false;
-  std::string model_label;
 };
 
 // One supported ZED X camera ready to be managed by an AdapterNode.
@@ -54,8 +57,10 @@ struct DiscoveredCamera {
   bool stereo = true;          // False for ZED X One models.
 };
 
+// The supported cameras seen in one enumeration pass.
 struct DiscoveryPass {
   std::vector<DiscoveredCamera> cameras;
+  // True if a supported device was not AVAILABLE or reported serial number 0.
   bool any_unavailable = false;
 };
 
@@ -63,34 +68,59 @@ struct SettleConfig {
   int max_attempts = 5;
   // Wait before confirming a pass where all discovered cameras were AVAILABLE.
   std::chrono::milliseconds settle_delay{1000};
-  // Wait before retrying after an empty pass or a GMSL/Argus reset.
+  // Wait before the pass that follows an empty pass or one with an
+  // unavailable camera.
   std::chrono::milliseconds retry_delay{2000};
 };
 
 // Maps a supported ZED X device to a DiscoveredCamera, or nullopt if
 // unsupported.
-std::optional<DiscoveredCamera> ClassifyDevice(const RawDevice& device);
+[[nodiscard]] std::optional<DiscoveredCamera> ClassifyDevice(
+    const RawDevice& device);
 
-// Filters `devices` to supported models, deduplicates by `serial_number`, and
-// records whether any supported device is unavailable. Calls `on_unsupported`
-// (when non-null) for each skipped device.
-DiscoveryPass CollectSupportedDevices(
-    absl::Span<const RawDevice> devices,
-    const std::function<void(const RawDevice&)>& on_unsupported = nullptr);
+// Filters `devices` to supported models and deduplicates by `serial_number`.
+// A device that reports serial number 0 is left out, because the wrapper reads
+// serial number 0 as "open any camera".
+[[nodiscard]] DiscoveryPass CollectSupportedDevices(
+    absl::Span<const RawDevice> devices);
 
-// Runs up to `config.max_attempts` discovery passes until two consecutive
-// non-empty passes report the same count of all-AVAILABLE cameras. Triggers
-// `reboot_gmsl` at most once if a pass is empty or contains an unavailable
-// camera. Returns {} if `is_ok()` or `sleep_while_ok()` turns false.
-std::vector<DiscoveredCamera> SettleDevices(
-    const std::function<DiscoveryPass(int attempt)>& enumerate_pass,
-    const std::function<void()>& reboot_gmsl,
-    const std::function<bool(std::chrono::milliseconds)>& sleep_while_ok,
-    const std::function<bool()>& is_ok, const SettleConfig& config = {});
+struct SettleCallbacks {
+  absl::FunctionRef<DiscoveryPass(int attempt)> enumerate_pass;
+  absl::FunctionRef<void()> reboot_gmsl;
+  absl::FunctionRef<bool(std::chrono::milliseconds)> sleep_while_ok;
+  absl::FunctionRef<bool()> is_ok;
+};
 
-std::string ColorImageTopic(absl::string_view serial, bool stereo);
-std::string RightImageTopic(absl::string_view serial);
-std::string InfoTopic(absl::string_view image_topic);
+// Runs up to `config.max_attempts` enumeration passes. Returns the cameras of
+// the first pass that has the same camera count as the pass before it, with
+// every camera AVAILABLE in both.
+//
+// After the first pass that is empty or has an unavailable camera, calls
+// `callbacks.reboot_gmsl` once if another attempt remains, and forgets the
+// passes before the reset.
+//
+// If the attempts run out, returns the largest pass since the reset (if there
+// was one), preferring passes whose cameras were all AVAILABLE. That pass can
+// contain unavailable cameras, and is empty if no such pass saw a camera.
+//
+// Returns {} if `callbacks.is_ok()` or `callbacks.sleep_while_ok()` returns
+// false.
+[[nodiscard]] std::vector<DiscoveredCamera> SettleDevices(
+    const SettleCallbacks& callbacks, const SettleConfig& config = {});
+
+// ROS namespace of `camera`'s wrapper component (`/zed/camera_<serial>`).
+[[nodiscard]] std::string WrapperNamespace(const DiscoveredCamera& camera);
+
+// Raw color image topic of `camera`'s wrapper: the left sensor of a stereo
+// camera, the only sensor of a mono camera.
+[[nodiscard]] std::string ColorImageTopic(const DiscoveredCamera& camera);
+
+// Raw image topic of the right sensor of stereo camera `camera`.
+[[nodiscard]] std::string RightImageTopic(const DiscoveredCamera& camera);
+
+// CameraInfo topic published beside `image_topic`: the last path segment is
+// replaced with `camera_info`.
+[[nodiscard]] std::string InfoTopic(absl::string_view image_topic);
 
 }  // namespace flowstate_zed
 

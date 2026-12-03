@@ -16,11 +16,17 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <future>
 #include <memory>
+#include <optional>
+#include <string>
 #include <thread>
 
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/time/time.h"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/camera_info.hpp"
@@ -28,136 +34,375 @@
 namespace flowstate_zed {
 namespace {
 
+using ::sensor_msgs::msg::CameraInfo;
+
 struct FakeFrame {
   int id = 0;
 };
 
-rclcpp::Time Stamp(int64_t sec) { return rclcpp::Time(sec, 0, RCL_ROS_TIME); }
+using Cache = FrameCache<FakeFrame>;
 
-std::unique_ptr<sensor_msgs::msg::CameraInfo> MakeInfo(int64_t sec) {
-  auto info = std::make_unique<sensor_msgs::msg::CameraInfo>();
-  info->header.stamp = Stamp(sec);
+constexpr std::chrono::seconds kTimeout(15);
+constexpr std::chrono::seconds kStartupTimeout(60);
+
+rclcpp::Time Stamp(int32_t sec) { return rclcpp::Time(sec, 0, RCL_ROS_TIME); }
+
+Cache::SteadyTime Steady(int sec) {
+  return Cache::SteadyTime(std::chrono::seconds(sec));
+}
+
+std::unique_ptr<FakeFrame> Frame(int id) {
+  return std::make_unique<FakeFrame>(FakeFrame{id});
+}
+
+std::unique_ptr<CameraInfo> MakeInfo() {
+  auto info = std::make_unique<CameraInfo>();
   info->width = 1920;
   info->height = 1200;
   return info;
 }
 
-TEST(FrameCacheTest, MonoMovesFrameAndPreservesLastStampForNextCall) {
-  FrameCache<FakeFrame> cache(/*stereo=*/false);
-  cache.OnLeftInfo(MakeInfo(1));
-  cache.OnLeftImage(std::make_unique<FakeFrame>(FakeFrame{1}), Stamp(10),
-                    Stamp(10));
+// Feeds a cache from a second thread for as long as it lives, so a wait that
+// starts at any moment is followed by a newer frame. Frame n has id n and a
+// left stamp of n seconds; its right frame is stamped `right_lag` seconds
+// earlier.
+class FrameProducer {
+ public:
+  FrameProducer(Cache& cache, int first_id, bool stereo, int right_lag = 0)
+      : thread_([this, &cache, first_id, stereo, right_lag]() {
+          for (int id = first_id; !stop_; ++id) {
+            cache.OnLeftImage(Frame(id), Stamp(id), Steady(id));
+            if (stereo) {
+              cache.OnRightImage(Frame(id), Stamp(id - right_lag));
+            }
+            std::this_thread::yield();
+          }
+        }) {}
+  ~FrameProducer() {
+    stop_ = true;
+    thread_.join();
+  }
+  FrameProducer(const FrameProducer&) = delete;
+  FrameProducer& operator=(const FrameProducer&) = delete;
+
+ private:
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+};
+
+TEST(FrameCacheTest, StartupWaitUsesStartupDeadlineUntilFirstFrame) {
+  Cache cache(/*stereo=*/false);
+  cache.OnLeftInfo(MakeInfo());
+  cache.SetWrapperReady(true);
+
+  const absl::StatusOr<Cache::SnapshotData> snap =
+      cache.WaitAndTakeSnapshot(absl::Milliseconds(30), absl::Milliseconds(60));
+  EXPECT_EQ(snap.status().code(), absl::StatusCode::kDeadlineExceeded);
+  EXPECT_NE(std::string(snap.status().message()).find("60ms"),
+            std::string::npos)
+      << snap.status();
+}
+
+TEST(FrameCacheTest, MonoSnapshotRejectsAlreadySeenFrame) {
+  Cache cache(/*stereo=*/false);
+  cache.OnLeftInfo(MakeInfo());
+  cache.OnLeftImage(Frame(1), Stamp(1), Steady(1));
   EXPECT_TRUE(cache.HasFirstFrame());
   cache.SetWrapperReady(true);
 
-  std::thread producer([&]() {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    cache.OnLeftImage(std::make_unique<FakeFrame>(FakeFrame{2}), Stamp(20),
-                      Stamp(20));
-  });
-  auto snap1 = cache.WaitAndTakeSnapshot(absl::Seconds(1), absl::Seconds(1));
-  producer.join();
-  ASSERT_TRUE(snap1.ok()) << snap1.status();
-  EXPECT_EQ(snap1->left_frame->id, 2);
-  EXPECT_EQ(snap1->left_stamp, Stamp(20));
-  EXPECT_EQ(rclcpp::Time(snap1->left_info.header.stamp), Stamp(20));
-
-  // Without a newer frame, a back-to-back call times out (even though
-  // left_frame_ was moved out, last_left_stamp_ == 20 is preserved).
-  auto snap2 =
-      cache.WaitAndTakeSnapshot(absl::Milliseconds(30), absl::Milliseconds(30));
-  EXPECT_EQ(snap2.status().code(), absl::StatusCode::kDeadlineExceeded);
+  const absl::StatusOr<Cache::SnapshotData> snap =
+      cache.WaitAndTakeSnapshot(absl::Milliseconds(30), absl::Seconds(5));
+  EXPECT_EQ(snap.status().code(), absl::StatusCode::kDeadlineExceeded);
+  EXPECT_NE(std::string(snap.status().message()).find("30ms"),
+            std::string::npos)
+      << snap.status();
 }
 
-TEST(FrameCacheTest, StereoRequiresMatchingTimestampsAndUpdatesInfoStamp) {
-  FrameCache<FakeFrame> cache(/*stereo=*/true);
-  cache.OnLeftInfo(MakeInfo(1));
-  cache.OnRightInfo(MakeInfo(1));
+TEST(FrameCacheTest, MonoSnapshotTakesAFrameNewerThanTheLastOneSeen) {
+  Cache cache(/*stereo=*/false);
+  cache.OnLeftInfo(MakeInfo());
+  cache.OnLeftImage(Frame(1), Stamp(1), Steady(1));
+  EXPECT_TRUE(cache.HasFirstFrame());
   cache.SetWrapperReady(true);
 
-  // Mismatched pair does not satisfy WaitAndTakeSnapshot.
-  cache.OnLeftImage(std::make_unique<FakeFrame>(FakeFrame{10}), Stamp(100),
-                    Stamp(100));
-  cache.OnRightImage(std::make_unique<FakeFrame>(FakeFrame{9}), Stamp(99));
+  absl::StatusOr<Cache::SnapshotData> snap;
+  {
+    const FrameProducer producer(cache, /*first_id=*/100, /*stereo=*/false);
+    snap = cache.WaitAndTakeSnapshot(absl::Seconds(30), absl::Seconds(30));
+  }
+
+  ASSERT_TRUE(snap.ok()) << snap.status();
+  EXPECT_GE(snap->left.frame->id, 100);
+  EXPECT_EQ(snap->stamp, Stamp(snap->left.frame->id));
+  EXPECT_EQ(rclcpp::Time(snap->left.info.header.stamp, RCL_ROS_TIME),
+            snap->stamp);
+  EXPECT_FALSE(snap->right.has_value());
+}
+
+TEST(FrameCacheTest, BackToBackSnapshotWaitsForANewerFrameAndHandlesClockStep) {
+  Cache cache(/*stereo=*/false);
+  cache.OnLeftInfo(MakeInfo());
+  cache.SetWrapperReady(true);
+  // Feed one frame at a time until the snapshot returns, so that no frame
+  // follows the one it takes.
+  std::future<absl::StatusOr<Cache::SnapshotData>> first =
+      std::async(std::launch::async, [&cache]() {
+        return cache.WaitAndTakeSnapshot(absl::Seconds(30), absl::Seconds(30));
+      });
+  int last_id = 100;
+  while (first.wait_for(std::chrono::milliseconds(5)) !=
+         std::future_status::ready) {
+    ++last_id;
+    cache.OnLeftImage(Frame(last_id), Stamp(last_id), Steady(last_id));
+  }
+  const absl::StatusOr<Cache::SnapshotData> snap = first.get();
+  ASSERT_TRUE(snap.ok()) << snap.status();
+  ASSERT_EQ(snap->left.frame->id, last_id);
   EXPECT_FALSE(cache.HasFirstFrame());
 
-  std::thread producer([&]() {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    cache.OnLeftImage(std::make_unique<FakeFrame>(FakeFrame{11}), Stamp(101),
-                      Stamp(101));
-    cache.OnRightImage(std::make_unique<FakeFrame>(FakeFrame{12}), Stamp(101));
-  });
-  auto snap = cache.WaitAndTakeSnapshot(absl::Seconds(1), absl::Seconds(1));
-  producer.join();
+  // The frame was moved out, but the cache still tracks its sequence number:
+  // the next call uses the image deadline, not the startup deadline.
+  const absl::StatusOr<Cache::SnapshotData> empty_wait =
+      cache.WaitAndTakeSnapshot(absl::Milliseconds(30), absl::Seconds(5));
+  EXPECT_EQ(empty_wait.status().code(), absl::StatusCode::kDeadlineExceeded);
+  EXPECT_NE(std::string(empty_wait.status().message()).find("30ms"),
+            std::string::npos)
+      << empty_wait.status();
+
+  // Even if the ROS clock steps backward, a newer frame still wakes the next
+  // snapshot.
+  std::future<absl::StatusOr<Cache::SnapshotData>> second =
+      std::async(std::launch::async, [&cache]() {
+        return cache.WaitAndTakeSnapshot(absl::Seconds(30), absl::Seconds(30));
+      });
+  int next_id = last_id;
+  while (second.wait_for(std::chrono::milliseconds(5)) !=
+         std::future_status::ready) {
+    ++next_id;
+    cache.OnLeftImage(Frame(next_id), Stamp(1), Steady(next_id));
+  }
+  const absl::StatusOr<Cache::SnapshotData> after_step = second.get();
+  ASSERT_TRUE(after_step.ok()) << after_step.status();
+  EXPECT_GT(after_step->left.frame->id, last_id);
+  EXPECT_EQ(after_step->stamp, Stamp(1));
+}
+
+TEST(FrameCacheTest, StereoSnapshotRejectsMismatchedStamps) {
+  Cache cache(/*stereo=*/true);
+  cache.OnLeftInfo(MakeInfo());
+  cache.OnRightInfo(MakeInfo());
+  cache.OnLeftImage(Frame(1), Stamp(10), Steady(10));
+  cache.OnRightImage(Frame(1), Stamp(9));
+  EXPECT_FALSE(cache.HasFirstFrame());
+  cache.SetWrapperReady(true);
+
+  absl::StatusOr<Cache::SnapshotData> snap;
+  {
+    const FrameProducer producer(cache, /*first_id=*/100, /*stereo=*/true,
+                                 /*right_lag=*/1);
+    snap = cache.WaitAndTakeSnapshot(absl::Milliseconds(50),
+                                     absl::Milliseconds(50));
+  }
+  EXPECT_EQ(snap.status().code(), absl::StatusCode::kDeadlineExceeded);
+  EXPECT_FALSE(cache.HasFirstFrame());
+}
+
+TEST(FrameCacheTest, StereoSnapshotReturnsAMatchedPairStampedAlike) {
+  Cache cache(/*stereo=*/true);
+  cache.OnLeftInfo(MakeInfo());
+  cache.OnRightInfo(MakeInfo());
+  cache.SetWrapperReady(true);
+
+  absl::StatusOr<Cache::SnapshotData> snap;
+  {
+    const FrameProducer producer(cache, /*first_id=*/100, /*stereo=*/true);
+    snap = cache.WaitAndTakeSnapshot(absl::Seconds(30), absl::Seconds(30));
+  }
+
   ASSERT_TRUE(snap.ok()) << snap.status();
-  EXPECT_EQ(snap->left_frame->id, 11);
-  EXPECT_EQ(snap->right_frame->id, 12);
-  EXPECT_EQ(rclcpp::Time(snap->left_info.header.stamp), Stamp(101));
-  EXPECT_EQ(rclcpp::Time(snap->right_info.header.stamp), Stamp(101));
+  ASSERT_TRUE(snap->right.has_value());
+  ASSERT_NE(snap->right->frame, nullptr);
+  EXPECT_EQ(snap->left.frame->id, snap->right->frame->id);
+  EXPECT_EQ(rclcpp::Time(snap->left.info.header.stamp, RCL_ROS_TIME),
+            snap->stamp);
+  EXPECT_EQ(rclcpp::Time(snap->right->info.header.stamp, RCL_ROS_TIME),
+            snap->stamp);
+}
+
+TEST(FrameCacheTest, DescribeNeedsBothInfosOfAStereoCamera) {
+  Cache cache(/*stereo=*/true);
+  cache.OnLeftInfo(MakeInfo());
+  EXPECT_EQ(cache.WaitForCameraInfo(absl::Milliseconds(30)).status().code(),
+            absl::StatusCode::kUnavailable);
+
+  cache.OnRightInfo(MakeInfo());
+  const absl::StatusOr<Cache::DescribeData> info =
+      cache.WaitForCameraInfo(absl::Milliseconds(30));
+  ASSERT_TRUE(info.ok()) << info.status();
+  ASSERT_TRUE(info->right_info.has_value());
+  EXPECT_EQ(info->right_info->width, 1920u);
+  EXPECT_EQ(info->right_info->height, 1200u);
 }
 
 TEST(FrameCacheTest, RestartDropsStaleFramesAndPreservesCameraInfo) {
-  FrameCache<FakeFrame> cache(/*stereo=*/false);
-  cache.OnLeftInfo(MakeInfo(1));
-  cache.OnLeftImage(std::make_unique<FakeFrame>(FakeFrame{1}), Stamp(10),
-                    Stamp(10));
+  Cache cache(/*stereo=*/false);
+  cache.OnLeftInfo(MakeInfo());
+  cache.OnLeftImage(Frame(1), Stamp(10), Steady(10));
   cache.SetWrapperReady(true);
 
   cache.BeginRestart();
-  // CameraInfo remains available for Describe during restart.
-  auto desc = cache.WaitForCameraInfo(absl::Milliseconds(50));
-  ASSERT_TRUE(desc.ok()) << desc.status();
-  EXPECT_EQ(desc->left_info.width, 1920u);
+  EXPECT_FALSE(cache.HasFirstFrame());
+  // CameraInfo remains available for Describe during the restart.
+  const absl::StatusOr<Cache::DescribeData> info =
+      cache.WaitForCameraInfo(absl::Milliseconds(50));
+  ASSERT_TRUE(info.ok()) << info.status();
+  EXPECT_EQ(info->left_info.width, 1920u);
+  EXPECT_FALSE(info->right_info.has_value());
 
-  // Queued pre-restart frame arriving during restart advances min_valid_stamp_.
-  cache.OnLeftImage(std::make_unique<FakeFrame>(FakeFrame{2}), Stamp(15),
-                    Stamp(15));
-  cache.EndRestart(Stamp(16));
-
-  // Late frame <= 15 is rejected; frame 16 is accepted.
-  cache.OnLeftImage(std::make_unique<FakeFrame>(FakeFrame{3}), Stamp(15),
-                    Stamp(16));
+  // A frame of the old wrapper that was still queued arrives during the
+  // restart and is dropped.
+  cache.OnLeftImage(Frame(2), Stamp(15), Steady(15));
   EXPECT_FALSE(cache.HasFirstFrame());
 
-  cache.OnLeftImage(std::make_unique<FakeFrame>(FakeFrame{4}), Stamp(16),
-                    Stamp(16));
+  // After EndRestart(), startup_deadline applies again until the new wrapper
+  // delivers a frame and marks itself ready.
+  cache.EndRestart(Steady(16));
+  const absl::StatusOr<Cache::SnapshotData> before_frame =
+      cache.WaitAndTakeSnapshot(absl::Milliseconds(30), absl::Milliseconds(60));
+  EXPECT_EQ(before_frame.status().code(), absl::StatusCode::kDeadlineExceeded);
+  EXPECT_NE(std::string(before_frame.status().message()).find("60ms"),
+            std::string::npos)
+      << before_frame.status();
+
+  // The first frame of the new wrapper is accepted (even with an earlier stamp)
+  // and held back until the new wrapper is ready.
+  cache.OnLeftImage(Frame(3), Stamp(5), Steady(16));
   EXPECT_TRUE(cache.HasFirstFrame());
-  EXPECT_FALSE(cache.IsWrapperReady());
+  const absl::StatusOr<Cache::SnapshotData> before_ready =
+      cache.WaitAndTakeSnapshot(absl::Milliseconds(30), absl::Milliseconds(60));
+  EXPECT_EQ(before_ready.status().code(), absl::StatusCode::kDeadlineExceeded);
+  EXPECT_NE(std::string(before_ready.status().message()).find("60ms"),
+            std::string::npos)
+      << before_ready.status();
 
-  // Snapshot initiated while restart finishes receives the first post-restart
-  // frame once the wrapper thread marks readiness.
-  std::thread ready_thread([&]() {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    cache.SetWrapperReady(true);
-  });
-  auto snap = cache.WaitAndTakeSnapshot(absl::Seconds(1), absl::Seconds(1));
-  ready_thread.join();
+  cache.SetWrapperReady(true);
+  absl::StatusOr<Cache::SnapshotData> snap;
+  {
+    const FrameProducer producer(cache, /*first_id=*/100, /*stereo=*/false);
+    snap = cache.WaitAndTakeSnapshot(absl::Seconds(30), absl::Seconds(30));
+  }
   ASSERT_TRUE(snap.ok()) << snap.status();
-  EXPECT_EQ(snap->left_frame->id, 4);
-  EXPECT_EQ(rclcpp::Time(snap->left_info.header.stamp), Stamp(16));
+  EXPECT_GE(snap->left.frame->id, 100);
 }
 
-TEST(FrameCacheTest, RequestStopWakesBlockedWaiters) {
-  FrameCache<FakeFrame> cache(/*stereo=*/false);
-  std::thread stopper([&]() {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    cache.RequestStop();
-  });
-  auto info = cache.WaitForCameraInfo(absl::Seconds(2));
-  stopper.join();
+TEST(FrameCacheTest, RequestStopWakesABlockedCameraInfoWait) {
+  Cache cache(/*stereo=*/false);
+  std::future<absl::StatusOr<Cache::DescribeData>> pending = std::async(
+      std::launch::async,
+      [&cache]() { return cache.WaitForCameraInfo(absl::Seconds(30)); });
+  // Nothing can end the wait yet. This also gives it time to block.
+  EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(50)),
+            std::future_status::timeout);
+
+  cache.RequestStop();
+
+  // Well before the 30 s deadline.
+  ASSERT_EQ(pending.wait_for(std::chrono::seconds(10)),
+            std::future_status::ready);
+  const absl::StatusOr<Cache::DescribeData> info = pending.get();
+  // A timeout is Unavailable too; the message tells them apart.
   EXPECT_EQ(info.status().code(), absl::StatusCode::kUnavailable);
+  EXPECT_EQ(info.status().message(), "Adapter stopping");
+  EXPECT_TRUE(cache.IsStopRequested());
 }
 
-TEST(FrameCacheTest, LivenessSilenceDetection) {
-  FrameCache<FakeFrame> cache(/*stereo=*/false);
-  cache.ResetLivenessClock(Stamp(100));
-  EXPECT_FALSE(cache.IsSilent(Stamp(115), rclcpp::Duration::from_seconds(15)));
-  EXPECT_TRUE(cache.IsSilent(Stamp(116), rclcpp::Duration::from_seconds(15)));
+TEST(FrameCacheTest, RequestStopWakesABlockedSnapshotWait) {
+  Cache cache(/*stereo=*/false);
+  std::future<absl::StatusOr<Cache::SnapshotData>> pending =
+      std::async(std::launch::async, [&cache]() {
+        return cache.WaitAndTakeSnapshot(absl::Seconds(30), absl::Seconds(30));
+      });
+  EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(50)),
+            std::future_status::timeout);
+
+  cache.RequestStop();
+
+  ASSERT_EQ(pending.wait_for(std::chrono::seconds(10)),
+            std::future_status::ready);
+  const absl::StatusOr<Cache::SnapshotData> snap = pending.get();
+  EXPECT_EQ(snap.status().code(), absl::StatusCode::kUnavailable);
+  EXPECT_EQ(snap.status().message(), "Adapter stopping");
+}
+
+TEST(FrameCacheTest, StereoRestartClearsAndDropsRightFrames) {
+  Cache cache(/*stereo=*/true);
+  cache.OnLeftInfo(MakeInfo());
+  cache.OnRightInfo(MakeInfo());
+  cache.OnLeftImage(Frame(1), Stamp(10), Steady(10));
+  cache.OnRightImage(Frame(1), Stamp(10));
+  ASSERT_TRUE(cache.HasFirstFrame());
 
   cache.BeginRestart();
-  EXPECT_FALSE(cache.IsSilent(Stamp(200), rclcpp::Duration::from_seconds(15)));
-  cache.EndRestart(Stamp(200));
-  EXPECT_FALSE(cache.IsSilent(Stamp(205), rclcpp::Duration::from_seconds(15)));
+  // Stale right frame arriving during restart is dropped.
+  cache.OnRightImage(Frame(2), Stamp(10));
+  cache.EndRestart(Steady(11));
+
+  // If BeginRestart() failed to clear right_frame_ or OnRightImage() accepted
+  // the stale right frame during restart, a matching left frame alone would
+  // wrongly form a pair.
+  cache.OnLeftImage(Frame(3), Stamp(10), Steady(11));
+  EXPECT_FALSE(cache.HasFirstFrame());
+
+  cache.OnRightImage(Frame(3), Stamp(10));
+  EXPECT_TRUE(cache.HasFirstFrame());
+}
+
+TEST(FrameCacheTest, LivenessClockDetectsSilence) {
+  Cache cache(/*stereo=*/false);
+  // The clock does not run before it is reset.
+  EXPECT_EQ(cache.SilentFor(Steady(1000), kTimeout, kStartupTimeout),
+            std::nullopt);
+
+  // Before the first frame arrives, the startup timeout applies.
+  cache.ResetLivenessClock(Steady(100));
+  EXPECT_EQ(cache.SilentFor(Steady(116), kTimeout, kStartupTimeout),
+            std::nullopt);
+  EXPECT_EQ(cache.SilentFor(Steady(160), kTimeout, kStartupTimeout),
+            std::nullopt);
+  EXPECT_EQ(cache.SilentFor(Steady(161), kTimeout, kStartupTimeout),
+            std::chrono::seconds(61));
+
+  // Once a frame arrives, the shorter streaming timeout applies.
+  cache.OnLeftImage(Frame(1), Stamp(1), Steady(110));
+  EXPECT_EQ(cache.SilentFor(Steady(125), kTimeout, kStartupTimeout),
+            std::nullopt);
+  EXPECT_EQ(cache.SilentFor(Steady(126), kTimeout, kStartupTimeout),
+            std::chrono::seconds(16));
+}
+
+TEST(FrameCacheTest, LivenessClockPausesDuringARestart) {
+  Cache cache(/*stereo=*/false);
+  cache.ResetLivenessClock(Steady(100));
+  cache.OnLeftImage(Frame(1), Stamp(1), Steady(100));
+
+  cache.BeginRestart();
+  EXPECT_EQ(cache.SilentFor(Steady(200), kTimeout, kStartupTimeout),
+            std::nullopt);
+
+  // After a restart, the startup timeout applies again until a new frame lands.
+  cache.EndRestart(Steady(200));
+  EXPECT_EQ(cache.SilentFor(Steady(216), kTimeout, kStartupTimeout),
+            std::nullopt);
+  EXPECT_EQ(cache.SilentFor(Steady(260), kTimeout, kStartupTimeout),
+            std::nullopt);
+  EXPECT_EQ(cache.SilentFor(Steady(261), kTimeout, kStartupTimeout),
+            std::chrono::seconds(61));
+
+  cache.OnLeftImage(Frame(2), Stamp(2), Steady(210));
+  EXPECT_EQ(cache.SilentFor(Steady(225), kTimeout, kStartupTimeout),
+            std::nullopt);
+  EXPECT_EQ(cache.SilentFor(Steady(226), kTimeout, kStartupTimeout),
+            std::chrono::seconds(16));
 }
 
 }  // namespace

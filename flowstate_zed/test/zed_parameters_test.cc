@@ -16,31 +16,140 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <string>
 #include <vector>
 
+#include "flowstate_zed/camera_discovery.h"
+#include "rcl_interfaces/msg/set_parameters_result.hpp"
 #include "rclcpp/rclcpp.hpp"
 
 namespace flowstate_zed {
 namespace {
 
-std::map<std::string, rclcpp::ParameterValue> ToMap(
-    const std::vector<rclcpp::Parameter>& params) {
-  std::map<std::string, rclcpp::ParameterValue> out;
-  for (const rclcpp::Parameter& p : params) {
-    out[p.get_name()] = p.get_parameter_value();
+using ::rcl_interfaces::msg::SetParametersResult;
+using ParameterMap = std::map<std::string, rclcpp::ParameterValue>;
+
+ParameterMap ToMap(const std::vector<rclcpp::Parameter>& parameters) {
+  ParameterMap map;
+  for (const rclcpp::Parameter& parameter : parameters) {
+    map[parameter.get_name()] = parameter.get_parameter_value();
   }
-  return out;
+  return map;
+}
+
+DiscoveredCamera StereoCamera() {
+  return {.serial = "92232809",
+          .serial_number = 92232809,
+          .driver_type = "zed_x_nano",
+          .wrapper_model = "zedxnano",
+          .stereo = true};
+}
+
+DiscoveredCamera MonoCamera() {
+  return {.serial = "301985430",
+          .serial_number = 301985430,
+          .driver_type = "zed_x_one_gs",
+          .wrapper_model = "zedxonegs",
+          .stereo = false};
+}
+
+// Keeps ROS initialized for the lifetime of a node declared after it.
+struct ScopedRos {
+  ScopedRos() { rclcpp::init(0, nullptr); }
+  ~ScopedRos() { rclcpp::shutdown(); }
+  ScopedRos(const ScopedRos&) = delete;
+  ScopedRos& operator=(const ScopedRos&) = delete;
+};
+
+rclcpp::NodeOptions QuietNodeOptions() {
+  return rclcpp::NodeOptions()
+      .start_parameter_services(false)
+      .start_parameter_event_publisher(false);
 }
 
 TEST(ZedParametersTest, UnitConversions) {
   EXPECT_EQ(SecondsToMicroseconds(kExposureMinS), kExposureMinUs);
   EXPECT_EQ(SecondsToMicroseconds(kExposureMaxS), kExposureMaxUs);
+  EXPECT_EQ(SecondsToMicroseconds(0.0299996), 30000);
+  EXPECT_EQ(SecondsToMicroseconds(0.0299994), 29999);
   EXPECT_EQ(DecibelsToMillidecibels(kGainMinDb), kGainMinMdb);
   EXPECT_EQ(DecibelsToMillidecibels(1.5), kAutoGainMaxMdb);
+  EXPECT_EQ(DecibelsToMillidecibels(1.5006), 1501);
+  EXPECT_EQ(DecibelsToMillidecibels(1.5004), 1500);
   EXPECT_EQ(DecibelsToMillidecibels(kGainMaxDb), kGainMaxMdb);
+}
+
+TEST(ZedParametersTest, DeclaredParametersDefaultToCameraSettingsDefaults) {
+  const ScopedRos ros;
+  rclcpp::Node node("zed_parameters_test", QuietNodeOptions());
+
+  DeclareAdapterParameters(node);
+
+  EXPECT_EQ(ReadCameraSettings(node), CameraSettings{});
+}
+
+TEST(ZedParametersTest, ReadCameraSettingsMapsEveryParameterToItsField) {
+  const ScopedRos ros;
+  rclcpp::Node node("zed_parameters_test", QuietNodeOptions());
+  DeclareAdapterParameters(node);
+
+  // Distinct values (including opposite booleans) so any swapped field shows.
+  const SetParametersResult result = node.set_parameters_atomically({
+      rclcpp::Parameter("auto_exposure", false),
+      rclcpp::Parameter("exposure", 0.012),
+      rclcpp::Parameter("gain", 2.5),
+      rclcpp::Parameter("fps", 60.0),
+      rclcpp::Parameter("exposure_compensation", 61),
+      rclcpp::Parameter("ae_antibanding", 3),
+      rclcpp::Parameter("auto_white_balance", true),
+      rclcpp::Parameter("white_balance", 5200),
+      rclcpp::Parameter("gamma", 5),
+      rclcpp::Parameter("saturation", 6),
+      rclcpp::Parameter("sharpness", 7),
+      rclcpp::Parameter("denoising", 80),
+  });
+  ASSERT_TRUE(result.successful) << result.reason;
+
+  const CameraSettings settings = ReadCameraSettings(node);
+  EXPECT_FALSE(settings.auto_exposure);
+  EXPECT_EQ(settings.exposure_us, 12000);
+  EXPECT_EQ(settings.gain_mdb, 2500);
+  EXPECT_EQ(settings.fps, 60);
+  EXPECT_EQ(settings.exposure_compensation, 61);
+  EXPECT_EQ(settings.ae_antibanding, 3);
+  EXPECT_TRUE(settings.auto_white_balance);
+  EXPECT_EQ(settings.white_balance_100k, 52);
+  EXPECT_EQ(settings.gamma, 5);
+  EXPECT_EQ(settings.saturation, 6);
+  EXPECT_EQ(settings.sharpness, 7);
+  EXPECT_EQ(settings.denoising, 80);
+
+  const SetParametersResult flipped = node.set_parameters_atomically({
+      rclcpp::Parameter("auto_exposure", true),
+      rclcpp::Parameter("auto_white_balance", false),
+  });
+  ASSERT_TRUE(flipped.successful) << flipped.reason;
+  const CameraSettings inverted = ReadCameraSettings(node);
+  EXPECT_TRUE(inverted.auto_exposure);
+  EXPECT_FALSE(inverted.auto_white_balance);
+}
+
+TEST(ZedParametersTest, DeclaredRangesRejectOutOfRangeValues) {
+  const ScopedRos ros;
+  rclcpp::Node node("zed_parameters_test", QuietNodeOptions());
+  DeclareAdapterParameters(node);
+
+  EXPECT_FALSE(
+      node.set_parameter(rclcpp::Parameter("exposure", 0.05)).successful);
+  EXPECT_FALSE(node.set_parameter(rclcpp::Parameter("gain", 0.5)).successful);
+  EXPECT_FALSE(node.set_parameter(rclcpp::Parameter("gamma", 10)).successful);
+  EXPECT_FALSE(
+      node.set_parameter(rclcpp::Parameter("white_balance", 4250)).successful);
+  EXPECT_TRUE(
+      node.set_parameter(rclcpp::Parameter("white_balance", 4300)).successful);
 }
 
 TEST(ZedParametersTest, ValidateCameraParametersChecksFpsAndFiniteness) {
@@ -55,124 +164,180 @@ TEST(ZedParametersTest, ValidateCameraParametersChecksFpsAndFiniteness) {
   EXPECT_FALSE(
       ValidateCameraParameters({rclcpp::Parameter("fps", 10.0)}).successful);
 
-  const double kNaN = std::numeric_limits<double>::quiet_NaN();
-  const double kInf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double infinity = std::numeric_limits<double>::infinity();
   EXPECT_FALSE(
-      ValidateCameraParameters({rclcpp::Parameter("fps", kNaN)}).successful);
-  EXPECT_FALSE(ValidateCameraParameters({rclcpp::Parameter("exposure", kNaN)})
+      ValidateCameraParameters({rclcpp::Parameter("fps", nan)}).successful);
+  EXPECT_FALSE(ValidateCameraParameters({rclcpp::Parameter("exposure", nan)})
                    .successful);
-  EXPECT_FALSE(
-      ValidateCameraParameters({rclcpp::Parameter("gain", kInf)}).successful);
+  EXPECT_FALSE(ValidateCameraParameters({rclcpp::Parameter("gain", infinity)})
+                   .successful);
   EXPECT_TRUE(ValidateCameraParameters({rclcpp::Parameter("exposure", 0.015),
                                         rclcpp::Parameter("gain", 2.5)})
                   .successful);
 }
 
-TEST(ZedParametersTest, RequiresWrapperRestartOnlyOnFpsChange) {
+TEST(ZedParametersTest, ValidateCameraParametersAcceptsIntegersAndBooleans) {
   EXPECT_TRUE(
-      RequiresWrapperRestart({rclcpp::Parameter("fps", kFps60)}, 30, 60));
-  EXPECT_FALSE(
-      RequiresWrapperRestart({rclcpp::Parameter("fps", kFps30)}, 30, 30));
-  EXPECT_FALSE(
-      RequiresWrapperRestart({rclcpp::Parameter("denoising", 80)}, 30, 30));
+      ValidateCameraParameters({rclcpp::Parameter("auto_exposure", false),
+                                rclcpp::Parameter("denoising", 80),
+                                rclcpp::Parameter("white_balance", 5200)})
+          .successful);
+}
+
+TEST(ZedParametersTest, HasParameterFindsByName) {
+  const std::vector<rclcpp::Parameter> parameters = {
+      rclcpp::Parameter("fps", kFps60),
+      rclcpp::Parameter("denoising", 80),
+  };
+  EXPECT_TRUE(HasParameter(parameters, "fps"));
+  EXPECT_TRUE(HasParameter(parameters, "denoising"));
+  EXPECT_FALSE(HasParameter(parameters, "gain"));
 }
 
 TEST(ZedParametersTest, StereoAutoRangeStateFlipsOnlyOnManualToAuto) {
   StereoAutoRangeState state;
-  // Idempotent true -> true must not toggle.
-  EXPECT_FALSE(state.Advance(true));
-  EXPECT_FALSE(state.Advance(true));
-  // true -> false stays unchanged; false -> true toggles.
-  EXPECT_FALSE(state.Advance(false));
-  EXPECT_TRUE(state.Advance(true));
-  // Idempotent true -> true stays true.
-  EXPECT_TRUE(state.Advance(true));
-  // Second manual -> auto flips back to false.
-  EXPECT_TRUE(state.Advance(false));
-  EXPECT_FALSE(state.Advance(true));
+  EXPECT_EQ(state.bound(), AutoRangeBound::kFull);
+  // Automatic to automatic does not flip.
+  EXPECT_EQ(state.Advance(/*auto_exposure=*/true), AutoRangeBound::kFull);
+  EXPECT_EQ(state.Advance(/*auto_exposure=*/true), AutoRangeBound::kFull);
+  // Neither does automatic to manual, nor manual to manual.
+  EXPECT_EQ(state.Advance(/*auto_exposure=*/false), AutoRangeBound::kFull);
+  EXPECT_EQ(state.Advance(/*auto_exposure=*/false), AutoRangeBound::kFull);
+  // Manual to automatic flips, once.
+  EXPECT_EQ(state.Advance(/*auto_exposure=*/true), AutoRangeBound::kTrimmed);
+  EXPECT_EQ(state.Advance(/*auto_exposure=*/true), AutoRangeBound::kTrimmed);
+  // The next manual to automatic transition flips back.
+  EXPECT_EQ(state.Advance(/*auto_exposure=*/false), AutoRangeBound::kTrimmed);
+  EXPECT_EQ(state.Advance(/*auto_exposure=*/true), AutoRangeBound::kFull);
+  EXPECT_EQ(state.bound(), AutoRangeBound::kFull);
 }
 
-TEST(ZedParametersTest, StereoVideoParametersAutoAndManual) {
+TEST(ZedParametersTest, StereoAutoRangeStateResetSetsTheModeWithoutFlipping) {
+  StereoAutoRangeState state;
+  state.Reset(/*auto_exposure=*/false);
+  EXPECT_EQ(state.bound(), AutoRangeBound::kFull);
+  EXPECT_EQ(state.Advance(/*auto_exposure=*/true), AutoRangeBound::kTrimmed);
+
+  state.Reset(/*auto_exposure=*/true);
+  EXPECT_EQ(state.bound(), AutoRangeBound::kTrimmed);
+  EXPECT_EQ(state.Advance(/*auto_exposure=*/true), AutoRangeBound::kTrimmed);
+}
+
+TEST(ZedParametersTest, StereoVideoParametersInAutomaticMode) {
   CameraSettings settings;
-  settings.auto_exposure = true;
-  settings.auto_white_balance = true;
+  settings.exposure_compensation = 61;
+  settings.ae_antibanding = 3;
+  settings.gamma = 5;
+  settings.saturation = 6;
+  settings.sharpness = 7;
   settings.denoising = 70;
 
-  auto untrimmed = ToMap(
-      BuildWrapperVideoParameters(settings, /*stereo=*/true, /*trim=*/false));
+  const ParameterMap untrimmed = ToMap(BuildWrapperVideoParameters(
+      settings, /*stereo=*/true, AutoRangeBound::kFull));
   EXPECT_EQ(untrimmed.count("video.auto_exposure_gain"), 0u);
-  EXPECT_EQ(untrimmed["video.auto_exposure_time_range_min"].get<int64_t>(),
+  EXPECT_EQ(untrimmed.at("video.auto_exposure_time_range_min").get<int64_t>(),
             kExposureMinUs);
-  EXPECT_EQ(untrimmed["video.auto_exposure_time_range_max"].get<int64_t>(),
+  EXPECT_EQ(untrimmed.at("video.auto_exposure_time_range_max").get<int64_t>(),
             kExposureMaxUs);
-  EXPECT_EQ(untrimmed["video.auto_analog_gain_range_min"].get<int64_t>(),
+  EXPECT_EQ(untrimmed.at("video.auto_analog_gain_range_min").get<int64_t>(),
             kGainMinMdb);
-  EXPECT_EQ(untrimmed["video.auto_analog_gain_range_max"].get<int64_t>(),
+  EXPECT_EQ(untrimmed.at("video.auto_analog_gain_range_max").get<int64_t>(),
             kAutoGainMaxMdb);
-  EXPECT_EQ(untrimmed["video.auto_digital_gain_range_min"].get<int64_t>(),
+  EXPECT_EQ(untrimmed.at("video.auto_digital_gain_range_min").get<int64_t>(),
             kManualDigitalGain);
-  EXPECT_EQ(untrimmed["video.auto_digital_gain_range_max"].get<int64_t>(),
+  EXPECT_EQ(untrimmed.at("video.auto_digital_gain_range_max").get<int64_t>(),
             kManualDigitalGain);
-  EXPECT_TRUE(untrimmed["video.auto_whitebalance"].get<bool>());
+  EXPECT_EQ(untrimmed.at("video.exposure_compensation").get<int64_t>(), 61);
+  EXPECT_EQ(untrimmed.at("video.ae_antibanding").get<int64_t>(), 3);
+  EXPECT_TRUE(untrimmed.at("video.auto_whitebalance").get<bool>());
   EXPECT_EQ(untrimmed.count("video.whitebalance_temperature"), 0u);
-  EXPECT_EQ(untrimmed["video.denoising"].get<int64_t>(), 70);
+  EXPECT_EQ(untrimmed.at("video.gamma").get<int64_t>(), 5);
+  EXPECT_EQ(untrimmed.at("video.saturation").get<int64_t>(), 6);
+  EXPECT_EQ(untrimmed.at("video.sharpness").get<int64_t>(), 7);
+  EXPECT_EQ(untrimmed.at("video.denoising").get<int64_t>(), 70);
+}
 
-  auto trimmed = ToMap(
-      BuildWrapperVideoParameters(settings, /*stereo=*/true, /*trim=*/true));
-  EXPECT_EQ(trimmed["video.auto_exposure_time_range_max"].get<int64_t>(),
+TEST(ZedParametersTest, StereoVideoParametersTrimTheAutomaticRanges) {
+  const ParameterMap trimmed = ToMap(BuildWrapperVideoParameters(
+      CameraSettings{}, /*stereo=*/true, AutoRangeBound::kTrimmed));
+  EXPECT_EQ(trimmed.at("video.auto_exposure_time_range_min").get<int64_t>(),
+            kExposureMinUs);
+  EXPECT_EQ(trimmed.at("video.auto_exposure_time_range_max").get<int64_t>(),
             kExposureMaxUs - 1);
-  EXPECT_EQ(trimmed["video.auto_analog_gain_range_max"].get<int64_t>(),
+  EXPECT_EQ(trimmed.at("video.auto_analog_gain_range_min").get<int64_t>(),
+            kGainMinMdb);
+  EXPECT_EQ(trimmed.at("video.auto_analog_gain_range_max").get<int64_t>(),
             kAutoGainMaxMdb - 1);
+}
 
+TEST(ZedParametersTest, StereoVideoParametersInManualMode) {
+  CameraSettings settings;
   settings.auto_exposure = false;
   settings.exposure_us = 12345;
   settings.gain_mdb = 4500;
   settings.auto_white_balance = false;
   settings.white_balance_100k = 52;
-  auto manual = ToMap(
-      BuildWrapperVideoParameters(settings, /*stereo=*/true, /*trim=*/true));
-  EXPECT_EQ(manual["video.auto_exposure_time_range_min"].get<int64_t>(), 12345);
-  EXPECT_EQ(manual["video.auto_exposure_time_range_max"].get<int64_t>(), 12345);
-  EXPECT_EQ(manual["video.auto_analog_gain_range_min"].get<int64_t>(), 4500);
-  EXPECT_EQ(manual["video.auto_analog_gain_range_max"].get<int64_t>(), 4500);
-  EXPECT_FALSE(manual["video.auto_whitebalance"].get<bool>());
-  EXPECT_EQ(manual["video.whitebalance_temperature"].get<int64_t>(), 52);
+
+  // Trimming applies to the automatic ranges only.
+  const ParameterMap manual = ToMap(BuildWrapperVideoParameters(
+      settings, /*stereo=*/true, AutoRangeBound::kTrimmed));
+  EXPECT_EQ(manual.at("video.auto_exposure_time_range_min").get<int64_t>(),
+            12345);
+  EXPECT_EQ(manual.at("video.auto_exposure_time_range_max").get<int64_t>(),
+            12345);
+  EXPECT_EQ(manual.at("video.auto_analog_gain_range_min").get<int64_t>(), 4500);
+  EXPECT_EQ(manual.at("video.auto_analog_gain_range_max").get<int64_t>(), 4500);
+  EXPECT_FALSE(manual.at("video.auto_whitebalance").get<bool>());
+  EXPECT_EQ(manual.at("video.whitebalance_temperature").get<int64_t>(), 52);
 }
 
-TEST(ZedParametersTest,
-     MonoVideoParametersAutoHasNoSentinelsAndManualSetsScalars) {
+TEST(ZedParametersTest, MonoVideoParametersInAutomaticMode) {
   CameraSettings settings;
-  settings.auto_exposure = true;
-  settings.auto_white_balance = true;
   settings.denoising = 65;
 
-  auto auto_map =
+  const ParameterMap automatic =
       ToMap(BuildWrapperVideoParameters(settings, /*stereo=*/false));
-  EXPECT_TRUE(auto_map["video.auto_exposure"].get<bool>());
-  EXPECT_EQ(auto_map.count("video.exposure_time"), 0u);
-  EXPECT_TRUE(auto_map["video.auto_analog_gain"].get<bool>());
-  EXPECT_EQ(auto_map.count("video.analog_gain"), 0u);
-  EXPECT_EQ(auto_map["video.auto_analog_gain_range_max"].get<int64_t>(),
+  EXPECT_TRUE(automatic.at("video.auto_exposure").get<bool>());
+  EXPECT_EQ(automatic.count("video.exposure_time"), 0u);
+  EXPECT_EQ(automatic.at("video.auto_exposure_time_range_min").get<int64_t>(),
+            kExposureMinUs);
+  EXPECT_EQ(automatic.at("video.auto_exposure_time_range_max").get<int64_t>(),
+            kExposureMaxUs);
+  EXPECT_TRUE(automatic.at("video.auto_analog_gain").get<bool>());
+  EXPECT_EQ(automatic.count("video.analog_gain"), 0u);
+  EXPECT_EQ(automatic.at("video.auto_analog_gain_range_min").get<int64_t>(),
+            kGainMinMdb);
+  EXPECT_EQ(automatic.at("video.auto_analog_gain_range_max").get<int64_t>(),
             kAutoGainMaxMdb);
-  EXPECT_FALSE(auto_map["video.auto_digital_gain"].get<bool>());
-  EXPECT_EQ(auto_map["video.digital_gain"].get<int64_t>(), kManualDigitalGain);
-  EXPECT_TRUE(auto_map["video.auto_whitebalance"].get<bool>());
-  EXPECT_EQ(auto_map.count("video.whitebalance_temperature"), 0u);
-  EXPECT_EQ(auto_map["video.denoising"].get<int64_t>(), 65);
+  EXPECT_FALSE(automatic.at("video.auto_digital_gain").get<bool>());
+  EXPECT_EQ(automatic.at("video.digital_gain").get<int64_t>(),
+            kManualDigitalGain);
+  EXPECT_EQ(automatic.at("video.auto_digital_gain_range_min").get<int64_t>(),
+            kManualDigitalGain);
+  EXPECT_EQ(automatic.at("video.auto_digital_gain_range_max").get<int64_t>(),
+            kManualDigitalGain);
+  EXPECT_TRUE(automatic.at("video.auto_whitebalance").get<bool>());
+  EXPECT_EQ(automatic.count("video.whitebalance_temperature"), 0u);
+  EXPECT_EQ(automatic.at("video.denoising").get<int64_t>(), 65);
+}
 
+TEST(ZedParametersTest, MonoVideoParametersInManualMode) {
+  CameraSettings settings;
   settings.auto_exposure = false;
   settings.exposure_us = 8000;
   settings.gain_mdb = 3000;
   settings.auto_white_balance = false;
   settings.white_balance_100k = 48;
-  auto manual_map =
+
+  const ParameterMap manual =
       ToMap(BuildWrapperVideoParameters(settings, /*stereo=*/false));
-  EXPECT_FALSE(manual_map["video.auto_exposure"].get<bool>());
-  EXPECT_EQ(manual_map["video.exposure_time"].get<int64_t>(), 8000);
-  EXPECT_FALSE(manual_map["video.auto_analog_gain"].get<bool>());
-  EXPECT_EQ(manual_map["video.analog_gain"].get<int64_t>(), 3000);
-  EXPECT_FALSE(manual_map["video.auto_whitebalance"].get<bool>());
-  EXPECT_EQ(manual_map["video.whitebalance_temperature"].get<int64_t>(), 48);
+  EXPECT_FALSE(manual.at("video.auto_exposure").get<bool>());
+  EXPECT_EQ(manual.at("video.exposure_time").get<int64_t>(), 8000);
+  EXPECT_FALSE(manual.at("video.auto_analog_gain").get<bool>());
+  EXPECT_EQ(manual.at("video.analog_gain").get<int64_t>(), 3000);
+  EXPECT_FALSE(manual.at("video.auto_whitebalance").get<bool>());
+  EXPECT_EQ(manual.at("video.whitebalance_temperature").get<int64_t>(), 48);
 }
 
 TEST(ZedParametersTest, DiffWrapperParametersFiltersUnchangedValues) {
@@ -181,60 +346,85 @@ TEST(ZedParametersTest, DiffWrapperParametersFiltersUnchangedValues) {
       rclcpp::Parameter("video.saturation", 6),
       rclcpp::Parameter("video.denoising", 50),
   };
-  const std::map<std::string, rclcpp::ParameterValue> current = {
+  const ParameterMap current = {
       {"video.gamma", rclcpp::ParameterValue(8)},
       {"video.saturation", rclcpp::ParameterValue(4)},
       {"video.denoising", rclcpp::ParameterValue(50)},
   };
+
   const std::vector<rclcpp::Parameter> changes = DiffWrapperParameters(
       desired,
       [&current](const std::string& name) { return current.at(name); });
+
   ASSERT_EQ(changes.size(), 1u);
   EXPECT_EQ(changes[0].get_name(), "video.saturation");
   EXPECT_EQ(changes[0].as_int(), 6);
 }
 
-TEST(ZedParametersTest, BuildWrapperOptionsSetsStereoAndMonoOverrides) {
-  DiscoveredCamera stereo_cam{
-      .serial = "92232809",
-      .serial_number = 92232809,
-      .driver_type = "zed_x_nano",
-      .wrapper_model = "zedxnano",
-      .stereo = true,
-  };
+TEST(ZedParametersTest, BuildWrapperOptionsForAStereoCamera) {
   CameraSettings settings;
   settings.fps = 60;
   settings.denoising = 33;
 
-  const rclcpp::NodeOptions stereo_opts =
-      BuildWrapperOptions(stereo_cam, settings);
-  EXPECT_TRUE(stereo_opts.use_intra_process_comms());
-  auto stereo_overrides = ToMap(stereo_opts.parameter_overrides());
-  EXPECT_EQ(stereo_overrides["general.camera_model"].get<std::string>(),
-            "zedxnano");
-  EXPECT_EQ(stereo_overrides["general.serial_number"].get<int64_t>(), 92232809);
-  EXPECT_EQ(stereo_overrides[std::string(kWrapperFrameRate)].get<int64_t>(),
-            60);
-  EXPECT_FALSE(stereo_overrides["general.self_calib"].get<bool>());
-  EXPECT_DOUBLE_EQ(stereo_overrides["general.pub_frame_rate"].get<double>(),
-                   0.0);
-  EXPECT_TRUE(stereo_overrides["video.publish_raw"].get<bool>());
-  EXPECT_TRUE(stereo_overrides["video.enable_24bit_output"].get<bool>());
-  EXPECT_EQ(stereo_overrides["video.denoising"].get<int64_t>(), 33);
+  const rclcpp::NodeOptions options =
+      BuildWrapperOptions(StereoCamera(), settings);
 
-  DiscoveredCamera mono_cam{
-      .serial = "301985430",
-      .serial_number = 301985430,
-      .driver_type = "zed_x_one_gs",
-      .wrapper_model = "zedxonegs",
-      .stereo = false,
-  };
-  const rclcpp::NodeOptions mono_opts = BuildWrapperOptions(mono_cam, settings);
-  auto mono_overrides = ToMap(mono_opts.parameter_overrides());
-  EXPECT_EQ(mono_overrides["general.camera_model"].get<std::string>(),
+  EXPECT_TRUE(options.use_intra_process_comms());
+  EXPECT_EQ(options.arguments(),
+            (std::vector<std::string>{"--ros-args", "-r",
+                                      "__ns:=/zed/camera_92232809", "-r",
+                                      "__node:=zed_node"}));
+  const ParameterMap overrides = ToMap(options.parameter_overrides());
+  EXPECT_EQ(overrides.at("general.camera_model").get<std::string>(),
+            "zedxnano");
+  EXPECT_EQ(overrides.at("general.serial_number").get<int64_t>(), 92232809);
+  EXPECT_EQ(overrides.at(std::string(kWrapperFrameRate)).get<int64_t>(), 60);
+  EXPECT_FALSE(overrides.at("general.self_calib").get<bool>());
+  EXPECT_DOUBLE_EQ(overrides.at("general.pub_frame_rate").get<double>(), 0.0);
+  EXPECT_TRUE(overrides.at("video.publish_raw").get<bool>());
+  EXPECT_TRUE(overrides.at("video.enable_24bit_output").get<bool>());
+  EXPECT_TRUE(overrides.at("video.publish_left_right").get<bool>());
+  EXPECT_EQ(overrides.at("video.denoising").get<int64_t>(), 33);
+  // The stereo wrapper has no video.auto_exposure switch of its own.
+  EXPECT_EQ(overrides.count("video.auto_exposure"), 0u);
+  EXPECT_EQ(overrides.at("video.auto_exposure_time_range_max").get<int64_t>(),
+            kExposureMaxUs);
+}
+
+TEST(ZedParametersTest, BuildWrapperOptionsPassesTheTrimFlagOn) {
+  const rclcpp::NodeOptions options = BuildWrapperOptions(
+      StereoCamera(), CameraSettings{}, AutoRangeBound::kTrimmed);
+
+  const ParameterMap overrides = ToMap(options.parameter_overrides());
+  EXPECT_EQ(overrides.at("video.auto_exposure_time_range_max").get<int64_t>(),
+            kExposureMaxUs - 1);
+  EXPECT_EQ(overrides.at("video.auto_analog_gain_range_max").get<int64_t>(),
+            kAutoGainMaxMdb - 1);
+}
+
+TEST(ZedParametersTest, BuildWrapperOptionsForAMonoCamera) {
+  CameraSettings settings;
+  settings.denoising = 33;
+
+  const rclcpp::NodeOptions options =
+      BuildWrapperOptions(MonoCamera(), settings);
+
+  EXPECT_EQ(options.arguments(),
+            (std::vector<std::string>{"--ros-args", "-r",
+                                      "__ns:=/zed/camera_301985430", "-r",
+                                      "__node:=zed_node"}));
+  const ParameterMap overrides = ToMap(options.parameter_overrides());
+  EXPECT_EQ(overrides.at("general.camera_model").get<std::string>(),
             "zedxonegs");
-  EXPECT_EQ(mono_overrides.count("general.self_calib"), 0u);
-  EXPECT_EQ(mono_overrides["video.denoising"].get<int64_t>(), 33);
+  EXPECT_EQ(overrides.at("general.serial_number").get<int64_t>(), 301985430);
+  EXPECT_EQ(overrides.count("general.self_calib"), 0u);
+  EXPECT_EQ(overrides.count("video.publish_left_right"), 0u);
+  EXPECT_EQ(overrides.at("video.denoising").get<int64_t>(), 33);
+  // The mono form of the exposure settings, with the automatic gain cap.
+  EXPECT_TRUE(overrides.at("video.auto_exposure").get<bool>());
+  EXPECT_TRUE(overrides.at("video.auto_analog_gain").get<bool>());
+  EXPECT_EQ(overrides.at("video.auto_analog_gain_range_max").get<int64_t>(),
+            kAutoGainMaxMdb);
 }
 
 }  // namespace

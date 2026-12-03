@@ -16,7 +16,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -27,15 +26,21 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "flowstate_zed/camera_discovery.h"
 #include "flowstate_zed/image_conversion.h"
 #include "flowstate_zed/zed_parameters.h"
 #include "geometry_msgs/msg/transform_stamped.hpp"
+#include "rcl_interfaces/msg/set_parameters_result.hpp"
+#include "sensor_msgs/msg/image.hpp"
 #include "sl/Camera.hpp"
 #include "snapshot_interfaces/msg/image_snapshot.hpp"
 #include "std_msgs/msg/header.hpp"
@@ -43,23 +48,36 @@
 #include "zed_components/zed_camera_one_component.hpp"
 
 namespace flowstate_zed {
+
+using ::sensor_msgs::msg::CameraInfo;
+using ::sensor_msgs::msg::Image;
+using ::snapshot_interfaces::msg::ImageSnapshot;
+
 namespace {
 
 constexpr absl::Duration kImageDeadline = absl::Seconds(5);
 constexpr absl::Duration kStartupDeadline = absl::Seconds(8);
-// A camera silent for this long ends the adapter; the spawner recreates it.
+// A streaming camera silent for this long ends the adapter; the spawner
+// recreates it. Startup uses a longer budget because Argus serializes GMSL
+// opens across cameras on multi-camera boxes.
 constexpr std::chrono::seconds kLivenessTimeout(15);
+constexpr std::chrono::seconds kStartupLivenessTimeout(60);
 constexpr std::chrono::seconds kLivenessPollPeriod(1);
 constexpr std::chrono::milliseconds kSubExecutorSpinSlice(100);
 constexpr std::chrono::milliseconds kWrapperStartupSpinSlice(20);
 constexpr std::chrono::milliseconds kWrapperSteadySpinSlice(100);
 constexpr size_t kServiceExecutorThreads = 3;
 constexpr size_t kSubscriptionQueueDepth = 5;
+// Longest wait for the subscription thread to work through its queues.
+constexpr absl::Duration kDrainTimeout = absl::Seconds(1);
+// Longest wait for a wrapper that ROS shutdown is still closing.
+constexpr absl::Duration kWrapperCloseTimeout = absl::Seconds(10);
 
 void CancelQuietly(rclcpp::Executor& executor) {
   try {
     executor.cancel();
   } catch (const std::exception&) {
+    // Already cancelled or rclcpp is shutting down.
   }
 }
 
@@ -103,19 +121,21 @@ absl::StatusOr<geometry_msgs::msg::Transform> ReadRightSensorPose(
   return pose;
 }
 
-absl::Status ConvertStampedMatToRgb8(stereolabs::StampedSlMat& stamped,
-                                     sensor_msgs::msg::Image& dst) {
-  size_t channels = 0;
-  const uint8_t* ptr = nullptr;
+// The wrapper clones each sl::Mat before publishing it, so `stamped` owns its
+// pixels and is read here without synchronizing with the grab thread.
+absl::StatusOr<Image> ConvertStampedMatToRgb8(
+    stereolabs::StampedSlMat& stamped) {
+  RawBgrImageView view;
+  const uint8_t* pixels = nullptr;
   switch (stamped.mat.getDataType()) {
     case sl::MAT_TYPE::U8_C3:
-      channels = 3;
-      ptr = reinterpret_cast<const uint8_t*>(
+      view.channels = 3;
+      pixels = reinterpret_cast<const uint8_t*>(
           stamped.mat.getPtr<sl::uchar3>(sl::MEM::CPU));
       break;
     case sl::MAT_TYPE::U8_C4:
-      channels = 4;
-      ptr = reinterpret_cast<const uint8_t*>(
+      view.channels = 4;
+      pixels = reinterpret_cast<const uint8_t*>(
           stamped.mat.getPtr<sl::uchar4>(sl::MEM::CPU));
       break;
     default:
@@ -123,15 +143,29 @@ absl::Status ConvertStampedMatToRgb8(stereolabs::StampedSlMat& stamped,
           absl::StrCat("Unsupported sl::MAT_TYPE: ",
                        static_cast<int>(stamped.mat.getDataType())));
   }
-  const uint32_t width = static_cast<uint32_t>(stamped.mat.getWidth());
-  const uint32_t height = static_cast<uint32_t>(stamped.mat.getHeight());
-  const uint32_t step = static_cast<uint32_t>(stamped.mat.getStepBytes());
+  view.width = static_cast<uint32_t>(stamped.mat.getWidth());
+  view.height = static_cast<uint32_t>(stamped.mat.getHeight());
+  view.step = static_cast<uint32_t>(stamped.mat.getStepBytes());
+  view.data =
+      absl::MakeConstSpan(pixels, static_cast<size_t>(view.step) * view.height);
   std_msgs::msg::Header header;
   header.stamp = stamped.stamp;
   header.frame_id = stamped.frame_id;
-  return ConvertBgrToRgb8(ptr, width, height, step,
-                          static_cast<size_t>(step) * height, channels, header,
-                          dst);
+  return ConvertBgrToRgb8(view, header);
+}
+
+absl::StatusOr<ImageSnapshot> BuildImageSnapshot(
+    std::string topic_name,
+    FrameCache<stereolabs::StampedSlMat>::SensorFrame sensor) {
+  absl::StatusOr<Image> image = ConvertStampedMatToRgb8(*sensor.frame);
+  if (!image.ok()) {
+    return image.status();
+  }
+  ImageSnapshot snapshot;
+  snapshot.topic_name = std::move(topic_name);
+  snapshot.camera_info = std::move(sensor.info);
+  snapshot.image = std::move(*image);
+  return snapshot;
 }
 
 }  // namespace
@@ -176,27 +210,28 @@ void AdapterNode::DeclareParameters() {
 }
 
 void AdapterNode::Subscribe() {
-  subscription_group_ = create_callback_group(
-      rclcpp::CallbackGroupType::MutuallyExclusive, false);
+  subscription_group_ =
+      create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive,
+                            /*automatically_add_to_executor_with_node=*/false);
   rclcpp::SubscriptionOptions options;
   options.callback_group = subscription_group_;
 
+  const std::string color_topic = flowstate_zed::ColorImageTopic(camera_);
   left_image_sub_ = create_subscription<SlImageAdapter>(
-      ColorImageTopic(), kSubscriptionQueueDepth,
+      color_topic, kSubscriptionQueueDepth,
       [this](std::unique_ptr<stereolabs::StampedSlMat> msg) {
         const rclcpp::Time stamp = msg->stamp;
-        cache_.OnLeftImage(std::move(msg), stamp, get_clock()->now());
+        cache_.OnLeftImage(std::move(msg), stamp,
+                           std::chrono::steady_clock::now());
       },
       options);
-  color_info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
-      InfoTopic(ColorImageTopic()), kSubscriptionQueueDepth,
-      [this](sensor_msgs::msg::CameraInfo::UniquePtr msg) {
-        cache_.OnLeftInfo(std::move(msg));
-      },
+  color_info_sub_ = create_subscription<CameraInfo>(
+      InfoTopic(color_topic), kSubscriptionQueueDepth,
+      [this](CameraInfo::UniquePtr msg) { cache_.OnLeftInfo(std::move(msg)); },
       options);
   if (!camera_.stereo) return;
 
-  const std::string right_topic = RightImageTopic(serial_);
+  const std::string right_topic = RightImageTopic(camera_);
   right_image_sub_ = create_subscription<SlImageAdapter>(
       right_topic, kSubscriptionQueueDepth,
       [this](std::unique_ptr<stereolabs::StampedSlMat> msg) {
@@ -204,16 +239,14 @@ void AdapterNode::Subscribe() {
         cache_.OnRightImage(std::move(msg), stamp);
       },
       options);
-  right_info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
+  right_info_sub_ = create_subscription<CameraInfo>(
       InfoTopic(right_topic), kSubscriptionQueueDepth,
-      [this](sensor_msgs::msg::CameraInfo::UniquePtr msg) {
-        cache_.OnRightInfo(std::move(msg));
-      },
+      [this](CameraInfo::UniquePtr msg) { cache_.OnRightInfo(std::move(msg)); },
       options);
 }
 
 std::string AdapterNode::ColorImageTopic() const {
-  return flowstate_zed::ColorImageTopic(serial_, camera_.stereo);
+  return flowstate_zed::ColorImageTopic(camera_);
 }
 
 absl::Status AdapterNode::Main() {
@@ -234,11 +267,16 @@ absl::Status AdapterNode::Main() {
     return rclcpp::ok() ? start_status : absl::OkStatus();
   }
 
-  absl::Status status = absl::OkStatus();
+  const absl::Status status = RunExecutors();
+  StopWrapper();
+  return status;
+}
+
+absl::Status AdapterNode::RunExecutors() {
   // Everything below throws once rclcpp is shut down, which can happen while
   // this adapter is still starting.
   try {
-    cache_.ResetLivenessClock(get_clock()->now());
+    cache_.ResetLivenessClock(std::chrono::steady_clock::now());
     rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(),
                                                       kServiceExecutorThreads);
     rclcpp::executors::SingleThreadedExecutor sub_executor;
@@ -253,12 +291,12 @@ absl::Status AdapterNode::Main() {
     liveness_timer_ = create_wall_timer(
         kLivenessPollPeriod,
         [this, &executor, &sub_executor, &sub_stop]() {
-          rclcpp::Duration silent_for(0, 0);
-          if (cache_.IsSilent(get_clock()->now(),
-                              rclcpp::Duration(kLivenessTimeout),
-                              &silent_for)) {
+          if (const std::optional<std::chrono::steady_clock::duration>
+                  silent_for = cache_.SilentFor(
+                      std::chrono::steady_clock::now(), kLivenessTimeout,
+                      kStartupLivenessTimeout)) {
             RCLCPP_ERROR(get_logger(), "No image for %.0f s. Stopping adapter.",
-                         silent_for.seconds());
+                         std::chrono::duration<double>(*silent_for).count());
             cache_.RequestStop();
           }
           if (cache_.IsStopRequested()) {
@@ -268,20 +306,27 @@ absl::Status AdapterNode::Main() {
           }
         },
         timer_group_);
+    // The timer's callback refers to the locals above.
+    const absl::Cleanup reset_timer = [this]() { liveness_timer_.reset(); };
 
     executor.add_node(get_node_base_interface());
+    {
+      absl::MutexLock lock(&drain_mutex_);
+      subscriptions_spinning_ = true;
+    }
     std::thread sub_thread([this, &sub_executor, &sub_stop]() {
-      try {
-        while (rclcpp::ok() && !sub_stop) {
-          sub_executor.spin_once(kSubExecutorSpinSlice);
-        }
-      } catch (const std::exception& e) {
-        if (rclcpp::ok()) {
-          RCLCPP_ERROR(get_logger(), "Subscription executor failed: %s",
-                       e.what());
-        }
-      }
+      SpinSubscriptions(sub_executor, sub_stop);
     });
+    const absl::Cleanup join_sub_thread = [&sub_executor, &sub_stop,
+                                           &sub_thread]() {
+      sub_stop = true;
+      CancelQuietly(sub_executor);
+      sub_thread.join();
+    };
+    const absl::Cleanup clear_active = [this]() {
+      absl::MutexLock lock(&executor_mutex_);
+      active_executor_ = nullptr;
+    };
 
     bool should_spin = false;
     {
@@ -292,57 +337,90 @@ absl::Status AdapterNode::Main() {
       }
     }
     if (should_spin) {
-      try {
-        executor.spin();
-      } catch (const std::exception& e) {
-        if (rclcpp::ok()) {
-          status =
-              absl::InternalError(absl::StrCat("Executor failed: ", e.what()));
-        }
-      }
+      executor.spin();
     }
-    {
-      absl::MutexLock lock(&executor_mutex_);
-      active_executor_ = nullptr;
+    return absl::OkStatus();
+  } catch (const std::exception& e) {
+    if (!rclcpp::ok()) {
+      return absl::OkStatus();
     }
+    return absl::InternalError(absl::StrCat("Executor failed: ", e.what()));
+  }
+}
 
-    sub_stop = true;
-    CancelQuietly(sub_executor);
-    if (sub_thread.joinable()) {
-      sub_thread.join();
+void AdapterNode::SpinSubscriptions(rclcpp::Executor& executor,
+                                    const std::atomic<bool>& stop) {
+  try {
+    while (rclcpp::ok() && !stop) {
+      executor.spin_once(kSubExecutorSpinSlice);
+      bool drain = false;
+      {
+        absl::MutexLock lock(&drain_mutex_);
+        drain = drain_requested_;
+      }
+      if (!drain) continue;
+      // Each pass takes one message from every subscription that has one, and
+      // a subscription queues at most kSubscriptionQueueDepth.
+      for (size_t pass = 0; pass <= kSubscriptionQueueDepth; ++pass) {
+        executor.spin_some();
+      }
+      absl::MutexLock lock(&drain_mutex_);
+      drain_requested_ = false;
     }
-    liveness_timer_.reset();
   } catch (const std::exception& e) {
     if (rclcpp::ok()) {
-      status = absl::InternalError(absl::StrCat("Executor failed: ", e.what()));
+      RCLCPP_ERROR(get_logger(), "Subscription executor failed: %s", e.what());
     }
   }
-  StopWrapper();
-  return status;
+  absl::MutexLock lock(&drain_mutex_);
+  subscriptions_spinning_ = false;
+}
+
+void AdapterNode::DrainSubscriptions() {
+  absl::MutexLock lock(&drain_mutex_);
+  if (!subscriptions_spinning_) return;
+  drain_requested_ = true;
+  const auto drained = [this]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(drain_mutex_) {
+    return !drain_requested_ || !subscriptions_spinning_;
+  };
+  if (!drain_mutex_.AwaitWithTimeout(absl::Condition(&drained),
+                                     kDrainTimeout)) {
+    RCLCPP_WARN(get_logger(), "Subscriptions did not drain within %s",
+                absl::FormatDuration(kDrainTimeout).c_str());
+  }
+  drain_requested_ = false;
 }
 
 absl::Status AdapterNode::StartWrapper() {
   // Snapshot adapter parameters before locking wrapper_mutex_ so we preserve
   // the strict lock order NodeParameters::mutex_ -> wrapper_mutex_.
   const CameraSettings settings = ReadCameraSettings(*this);
-  bool trim_auto_range_max = false;
+  AutoRangeBound auto_range_bound = AutoRangeBound::kFull;
   {
     absl::MutexLock pending_lock(&pending_mutex_);
     wrapper_accepting_sync_ = false;
-    stereo_auto_range_.last_auto_exposure = settings.auto_exposure;
-    trim_auto_range_max = stereo_auto_range_.trim_auto_range_max;
+    stereo_auto_range_.Reset(settings.auto_exposure);
+    auto_range_bound = stereo_auto_range_.bound();
   }
 
   absl::MutexLock lock(&wrapper_mutex_);
   try {
     wrapper_fps_ = settings.fps;
     const rclcpp::NodeOptions options =
-        BuildWrapperOptions(camera_, settings, trim_auto_range_max);
+        BuildWrapperOptions(camera_, settings, auto_range_bound);
+    auto closed = std::make_shared<absl::Notification>();
+    // Notify after the wrapper destructor finishes closing the camera, not when
+    // the shared_ptr refcount drops to zero.
+    auto notify_closed = [closed](rclcpp::Node* node) {
+      delete node;
+      closed->Notify();
+    };
     if (camera_.stereo) {
-      wrapper_ = std::make_shared<stereolabs::ZedCamera>(options);
+      wrapper_.reset(new stereolabs::ZedCamera(options), notify_closed);
     } else {
-      wrapper_ = std::make_shared<stereolabs::ZedCameraOne>(options);
+      wrapper_.reset(new stereolabs::ZedCameraOne(options), notify_closed);
     }
+    wrapper_closed_ = std::move(closed);
     wrapper_stop_ = false;
     auto wrapper_executor =
         std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
@@ -350,69 +428,91 @@ absl::Status AdapterNode::StartWrapper() {
     // Spawn last so a failure above leaves no thread behind. Moving
     // `wrapper_executor` into the thread ensures it is destroyed on thread
     // exit, before StopWrapper() resets `wrapper_`.
-    wrapper_thread_ = std::thread([this, executor = std::move(wrapper_executor),
-                                   wrapper = wrapper_.get()]() {
-      bool ready = false;
-      try {
-        while (!wrapper_stop_ && rclcpp::ok()) {
-          executor->spin_once(ready ? kWrapperSteadySpinSlice
-                                    : kWrapperStartupSpinSlice);
-          // initNode() runs on this executor, declares parameters, opens the
-          // camera, and registers its parameter callback last. Seeing
-          // kWrapperFrameRate means initNode() returned; HasFirstFrame() means
-          // the camera opened and delivered a valid frame. Drain any settings
-          // written during startup before flipping wrapper_accepting_sync_ and
-          // advertising readiness.
-          if (!ready &&
-              wrapper->has_parameter(std::string(kWrapperFrameRate)) &&
-              cache_.HasFirstFrame()) {
-            for (;;) {
-              if (wrapper_stop_ || !rclcpp::ok()) break;
-              std::optional<CameraSettings> pending;
-              {
-                absl::MutexLock pending_lock(&pending_mutex_);
-                if (!pending_settings_) {
-                  wrapper_accepting_sync_ = true;
-                  break;
-                }
-                pending = std::exchange(pending_settings_, std::nullopt);
-              }
-              ApplyVideoSettingsToWrapper(*wrapper, *pending);
-            }
-            if (!wrapper_stop_ && rclcpp::ok()) {
-              cache_.SetWrapperReady(true);
-              ready = true;
-            }
-          }
-        }
-      } catch (const std::exception& e) {
-        if (rclcpp::ok()) {
-          RCLCPP_ERROR(get_logger(), "Wrapper executor failed: %s", e.what());
-        }
-      }
-    });
+    wrapper_thread_ = std::thread(
+        [this, executor = std::move(wrapper_executor),
+         wrapper = wrapper_.get()]() { SpinWrapper(*executor, *wrapper); });
     return absl::OkStatus();
   } catch (const std::exception& e) {
     wrapper_.reset();
+    wrapper_closed_.reset();
     return absl::InternalError(
         absl::StrCat("Wrapper start failed: ", e.what()));
   }
 }
 
+void AdapterNode::SpinWrapper(rclcpp::Executor& executor,
+                              rclcpp::Node& wrapper) {
+  bool ready = false;
+  try {
+    while (!wrapper_stop_ && rclcpp::ok()) {
+      executor.spin_once(ready ? kWrapperSteadySpinSlice
+                               : kWrapperStartupSpinSlice);
+      // initNode() runs on this executor, declares parameters, opens the
+      // camera, and registers its parameter callback last. Seeing
+      // kWrapperFrameRate means initNode() returned; HasFirstFrame() means
+      // the camera opened and delivered a valid frame.
+      if (ready || !wrapper.has_parameter(std::string(kWrapperFrameRate)) ||
+          !cache_.HasFirstFrame()) {
+        continue;
+      }
+      if (DrainPendingSettings(wrapper)) {
+        cache_.SetWrapperReady(true);
+        ready = true;
+      }
+    }
+  } catch (const std::exception& e) {
+    if (rclcpp::ok()) {
+      RCLCPP_ERROR(get_logger(), "Wrapper executor failed: %s", e.what());
+      // Nothing spins the wrapper any more. End the adapter so that the
+      // spawner replaces it.
+      cache_.RequestStop();
+    }
+  }
+}
+
+bool AdapterNode::DrainPendingSettings(rclcpp::Node& wrapper) {
+  while (!wrapper_stop_ && rclcpp::ok()) {
+    std::optional<CameraSettings> pending;
+    {
+      absl::MutexLock pending_lock(&pending_mutex_);
+      if (!pending_settings_) {
+        wrapper_accepting_sync_ = true;
+        return true;
+      }
+      pending = std::exchange(pending_settings_, std::nullopt);
+    }
+    ApplyVideoSettingsToWrapper(wrapper, *pending);
+  }
+  return false;
+}
+
 void AdapterNode::StopWrapper() {
-  absl::MutexLock lock(&wrapper_mutex_);
-  wrapper_stop_ = true;
-  if (wrapper_thread_.joinable()) {
-    wrapper_thread_.join();
-  }
-  cache_.SetWrapperReady(false);
+  std::shared_ptr<rclcpp::Node> wrapper;
+  std::shared_ptr<absl::Notification> closed;
   {
-    absl::MutexLock pending_lock(&pending_mutex_);
-    wrapper_accepting_sync_ = false;
-    pending_settings_.reset();
+    absl::MutexLock lock(&wrapper_mutex_);
+    wrapper_stop_ = true;
+    if (wrapper_thread_.joinable()) {
+      wrapper_thread_.join();
+    }
+    cache_.SetWrapperReady(false);
+    {
+      absl::MutexLock pending_lock(&pending_mutex_);
+      wrapper_accepting_sync_ = false;
+      pending_settings_.reset();
+    }
+    wrapper = std::move(wrapper_);
+    closed = std::move(wrapper_closed_);
   }
-  // The wrapper's destructor stops its threads and closes the camera.
-  wrapper_.reset();
+  // Destroy the wrapper and wait for its destructor outside wrapper_mutex_.
+  // During ROS shutdown the wrapper's pre-shutdown callback can hold the last
+  // reference while it closes the camera; `closed` fires after ~Node() returns.
+  wrapper.reset();
+  if (closed != nullptr &&
+      !closed->WaitForNotificationWithTimeout(kWrapperCloseTimeout)) {
+    RCLCPP_WARN(get_logger(), "Wrapper still closing after %s",
+                absl::FormatDuration(kWrapperCloseTimeout).c_str());
+  }
 }
 
 absl::StatusOr<snapshot_interfaces::srv::Describe::Response>
@@ -428,13 +528,16 @@ AdapterNode::BuildDescribeResponse() {
         BuildSensorInformation(info->left_info, "rgb", ColorImageTopic()));
     return response;
   }
+  if (!info->right_info) {
+    return absl::InternalError("Right CameraInfo missing for a stereo camera");
+  }
   // Order matters: Flowstate numbers sensors from 1 in this order.
   response.sensors.push_back(
       BuildSensorInformation(info->left_info, "left", ColorImageTopic()));
   geometry_msgs::msg::TransformStamped camera_t_right;
   camera_t_right.transform = right_pose_;
   response.sensors.push_back(BuildSensorInformation(
-      *info->right_info, "right", RightImageTopic(serial_), camera_t_right));
+      *info->right_info, "right", RightImageTopic(camera_), camera_t_right));
   return response;
 }
 
@@ -447,72 +550,64 @@ AdapterNode::BuildSnapshotResponse() {
   }
 
   snapshot_interfaces::srv::Snapshot::Response response;
-  snapshot_interfaces::msg::ImageSnapshot left_snapshot;
-  left_snapshot.topic_name = ColorImageTopic();
-  left_snapshot.camera_info = std::move(snap->left_info);
-  if (absl::Status status =
-          ConvertStampedMatToRgb8(*snap->left_frame, left_snapshot.image);
-      !status.ok()) {
-    return status;
+  absl::StatusOr<ImageSnapshot> left =
+      BuildImageSnapshot(ColorImageTopic(), std::move(snap->left));
+  if (!left.ok()) {
+    return left.status();
   }
-  response.images.push_back(std::move(left_snapshot));
+  response.images.push_back(std::move(*left));
   if (!camera_.stereo) {
     return response;
   }
-
-  snapshot_interfaces::msg::ImageSnapshot right_snapshot;
-  right_snapshot.topic_name = RightImageTopic(serial_);
-  right_snapshot.camera_info = std::move(snap->right_info);
-  if (absl::Status status =
-          ConvertStampedMatToRgb8(*snap->right_frame, right_snapshot.image);
-      !status.ok()) {
-    return status;
+  if (!snap->right) {
+    return absl::InternalError("Right frame missing for a stereo camera");
   }
-  response.images.push_back(std::move(right_snapshot));
+
+  absl::StatusOr<ImageSnapshot> right =
+      BuildImageSnapshot(RightImageTopic(camera_), std::move(*snap->right));
+  if (!right.ok()) {
+    return right.status();
+  }
+  response.images.push_back(std::move(*right));
   return response;
 }
 
 void AdapterNode::PostSetParameters(
-    const std::vector<rclcpp::Parameter>& parameters) {
-  bool restart = HasParameter(parameters, "fps");
-  if (restart) {
-    const int64_t target_fps = std::llround(get_parameter("fps").as_double());
+    absl::Span<const rclcpp::Parameter> parameters) {
+  const CameraSettings settings = ReadCameraSettings(*this);
+  bool restart = false;
+  if (HasParameter(parameters, "fps")) {
     absl::MutexLock lock(&wrapper_mutex_);
-    restart = !wrapper_ ||
-              RequiresWrapperRestart(parameters, wrapper_fps_, target_fps);
+    restart = !wrapper_ || wrapper_fps_ != settings.fps;
   }
   if (restart) {
-    // Frame rate is read once at camera open: recreate the wrapper.
-    RCLCPP_INFO(get_logger(), "Restarting camera for fps change");
-    cache_.BeginRestart();
-    StopWrapper();
-    if (!cache_.IsStopRequested() && rclcpp::ok()) {
-      if (absl::Status start_status = StartWrapper();
-          !start_status.ok() && rclcpp::ok()) {
-        RCLCPP_ERROR(get_logger(), "%s",
-                     std::string(start_status.message()).c_str());
-      }
-    }
-    cache_.EndRestart(get_clock()->now());
+    RestartWrapper();
     return;
   }
-  const CameraSettings settings = ReadCameraSettings(*this);
-  bool sync_now = false;
-  {
-    absl::MutexLock pending_lock(&pending_mutex_);
-    if (wrapper_accepting_sync_) {
-      sync_now = true;
-    } else {
-      pending_settings_ = settings;
+  SyncWrapperParameters(settings);
+}
+
+void AdapterNode::RestartWrapper() {
+  // Frame rate is read once at camera open: recreate the wrapper.
+  RCLCPP_INFO(get_logger(), "Restarting camera for fps change");
+  cache_.BeginRestart();
+  StopWrapper();
+  // The old wrapper is gone, so every frame it published is queued by now.
+  // Work through the queues while the cache still drops frames as
+  // pre-restart ones.
+  DrainSubscriptions();
+  cache_.EndRestart(std::chrono::steady_clock::now());
+  if (cache_.IsStopRequested() || !rclcpp::ok()) return;
+  if (absl::Status start_status = StartWrapper(); !start_status.ok()) {
+    if (rclcpp::ok()) {
+      RCLCPP_ERROR(get_logger(), "%s",
+                   std::string(start_status.message()).c_str());
     }
-  }
-  if (sync_now) {
-    SyncWrapperParameters();
+    cache_.RequestStop();
   }
 }
 
-void AdapterNode::SyncWrapperParameters() {
-  const CameraSettings settings = ReadCameraSettings(*this);
+void AdapterNode::SyncWrapperParameters(const CameraSettings& settings) {
   absl::MutexLock lock(&wrapper_mutex_);
   {
     absl::MutexLock pending_lock(&pending_mutex_);
@@ -526,13 +621,13 @@ void AdapterNode::SyncWrapperParameters() {
 
 void AdapterNode::ApplyVideoSettingsToWrapper(rclcpp::Node& wrapper,
                                               const CameraSettings& settings) {
-  bool trim_auto_range_max = false;
+  AutoRangeBound auto_range_bound = AutoRangeBound::kFull;
   if (camera_.stereo) {
     absl::MutexLock pending_lock(&pending_mutex_);
-    trim_auto_range_max = stereo_auto_range_.Advance(settings.auto_exposure);
+    auto_range_bound = stereo_auto_range_.Advance(settings.auto_exposure);
   }
-  const std::vector<rclcpp::Parameter> desired = BuildWrapperVideoParameters(
-      settings, camera_.stereo, trim_auto_range_max);
+  const std::vector<rclcpp::Parameter> desired =
+      BuildWrapperVideoParameters(settings, camera_.stereo, auto_range_bound);
   try {
     const std::vector<rclcpp::Parameter> changes =
         DiffWrapperParameters(desired, [&wrapper](const std::string& name) {

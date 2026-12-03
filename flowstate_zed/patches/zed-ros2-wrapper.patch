@@ -36,6 +36,12 @@
 #   - applyExposure(), applyAnalogGain(): skip resetting the auto range to
 #     [28, 30000] / [1000, 16000] when explicit range bounds are already dirty
 #     in the same update (including startup overrides on frame 0).
+#   - applyExposure(), applyAnalogGain(): when auto_* switches to true while
+#     an explicit range [min, max] with min != max is stored, write that range
+#     again instead of resetting it. Without this, switching to manual and
+#     back to automatic within one grab period, with an unchanged manual
+#     value, raised the analog gain ceiling to 16000 mdB. With a changed
+#     manual value the same quick switch still ends in manual mode.
 #
 # Apply with `git apply` in a checkout at the commit above. Lines before the
 # first "diff --git" are ignored by `git apply`.
@@ -119,7 +125,7 @@ index 43a69f5..441b0e1 100644
        }
        // <---- Grab errors?
 diff --git a/zed_components/src/zed_camera_one/src/zed_camera_one_component_main.cpp b/zed_components/src/zed_camera_one/src/zed_camera_one_component_main.cpp
-index 1d30348..a642773 100644
+index 1d30348..d172934 100644
 --- a/zed_components/src/zed_camera_one/src/zed_camera_one_component_main.cpp
 +++ b/zed_components/src/zed_camera_one/src/zed_camera_one_component_main.cpp
 @@ -947,16 +947,17 @@ void ZedCameraOne::initNode()
@@ -181,7 +187,7 @@ index 1d30348..a642773 100644
    }
    _frameCount++;
 diff --git a/zed_components/src/zed_camera_one/src/zed_camera_one_component_video.cpp b/zed_components/src/zed_camera_one/src/zed_camera_one_component_video.cpp
-index c2a6c9e..b84c2f1 100644
+index 461b24c..5c0dafe 100644
 --- a/zed_components/src/zed_camera_one/src/zed_camera_one_component_video.cpp
 +++ b/zed_components/src/zed_camera_one/src/zed_camera_one_component_video.cpp
 @@ -954,8 +954,12 @@ void ZedCameraOne::applyWhiteBalance()
@@ -197,11 +203,17 @@ index c2a6c9e..b84c2f1 100644
      setVideoSetting(
        sl::VIDEO_SETTINGS::WHITEBALANCE_TEMPERATURE, _camWBTemp * 100,
        "video.whitebalance_temperature");
-@@ -1009,7 +1013,10 @@ void ZedCameraOne::applyExposure()
+@@ -1009,7 +1013,16 @@ void ZedCameraOne::applyExposure()
      };
  
    if (_camAutoExposure) {
 -    if (_camDynParMapChanged["video.auto_exposure"]) {
++    if (_camDynParMapChanged["video.auto_exposure"] &&
++      _camAutoExpTimeRangeMin != _camAutoExpTimeRangeMax)
++    {
++      // Write the explicit range (again) instead of resetting it below.
++      _camDynParMapChanged["video.auto_exposure_time_range_max"] = true;
++    }
 +    if (_camDynParMapChanged["video.auto_exposure"] &&
 +      !_camDynParMapChanged["video.auto_exposure_time_range_min"] &&
 +      !_camDynParMapChanged["video.auto_exposure_time_range_max"])
@@ -209,7 +221,7 @@ index c2a6c9e..b84c2f1 100644
        set_parameters(
          {
            rclcpp::Parameter("video.auto_exposure_time_range_min", 28),
-@@ -1021,6 +1028,9 @@ void ZedCameraOne::applyExposure()
+@@ -1021,6 +1034,9 @@ void ZedCameraOne::applyExposure()
        "Set video.auto_exposure to "
          << (_camAutoExposure ? "TRUE" : "FALSE"));
    } else {
@@ -219,11 +231,17 @@ index c2a6c9e..b84c2f1 100644
      setVideoSetting(
        sl::VIDEO_SETTINGS::EXPOSURE_TIME, _camExpTime,
        "video.exposure_time");
-@@ -1104,7 +1114,10 @@ void ZedCameraOne::applyAnalogGain()
+@@ -1104,7 +1120,16 @@ void ZedCameraOne::applyAnalogGain()
      };
  
    if (_camAutoAnalogGain) {
 -    if (_camDynParMapChanged["video.auto_analog_gain"]) {
++    if (_camDynParMapChanged["video.auto_analog_gain"] &&
++      _camAutoAnalogGainRangeMin != _camAutoAnalogGainRangeMax)
++    {
++      // Write the explicit range (again) instead of resetting it below.
++      _camDynParMapChanged["video.auto_analog_gain_range_max"] = true;
++    }
 +    if (_camDynParMapChanged["video.auto_analog_gain"] &&
 +      !_camDynParMapChanged["video.auto_analog_gain_range_min"] &&
 +      !_camDynParMapChanged["video.auto_analog_gain_range_max"])
@@ -231,7 +249,7 @@ index c2a6c9e..b84c2f1 100644
        set_parameters(
          {
            rclcpp::Parameter("video.auto_analog_gain_range_min", 1000),
-@@ -1116,6 +1129,9 @@ void ZedCameraOne::applyAnalogGain()
+@@ -1116,6 +1141,9 @@ void ZedCameraOne::applyAnalogGain()
        "Set video.auto_analog_gain to "
          << (_camAutoAnalogGain ? "TRUE" : "FALSE"));
    } else {

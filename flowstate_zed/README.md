@@ -65,6 +65,8 @@ FLOWSTATE_IPC_ADDRESS=<ipc-ip> docker compose -f src/intrinsic-ros-camera-driver
 
 You can also store `FLOWSTATE_IPC_ADDRESS=<ipc-ip>` in `src/intrinsic-ros-camera-drivers/flowstate_zed/docker/.env` so `docker compose` commands do not need the variable on the command line.
 
+The image build also builds and runs the unit tests of `flowstate_zed_core`, the part of the driver that needs neither the ZED SDK nor a camera. Passing `-DFLOWSTATE_ZED_BUILD_DRIVER=OFF` to CMake skips `spawner_node` and its `find_package` calls, leaving only that library and its tests. `package.xml` still lists the dependencies of the driver.
+
 ### Stopping the driver and using Stereolabs tools
 
 While `flowstate_zed` is running, `spawner_node` holds an exclusive Argus/GMSL lock on all connected ZED X cameras. Before launching Stereolabs host tools (`ZED_Explorer`, `ZED_Depth_Viewer`, `ZED_Diagnostic`) on the ZED Box, stop the container so the cameras are closed cleanly:
@@ -144,29 +146,31 @@ The image builds `stereolabs/zed-ros2-wrapper` at commit `f134486a814111b1c737a4
    * **Clean stop on `exit(EXIT_FAILURE)` (4 edits):** Replaces the 4 reachable `exit(EXIT_FAILURE)` calls (`initNode()` camera open failure and grab-thread critical error in `ZedCamera` and `ZedCameraOne`) with clean component stops (`deInitNode()` on open failure; setting `mThreadStop` / `_threadStop` to leave the grab loop on critical grab error).
    * **Pre-shutdown callback lifetime guard (2 edits):** Captures `weak_from_this()` in the `add_pre_shutdown_callback` lambdas registered on the global ROS context so destroying a wrapper component on `fps` change or liveness recovery does not leave a dangling `this` pointer that segfaults during `rclcpp::shutdown()`.
    * **Defer `initServices()` until after `startCamera()` (2 edits):** Moves `initServices()` below the `startCamera()` check in both `initNode()` methods so a component that fails to open its camera does not advertise wrapper services with an uninitialized camera handle.
-2. **`ZedCameraOne` dynamic video parameter fixes (4 diff hunks):**
+2. **`ZedCameraOne` dynamic video parameter fixes:**
    * **Map `video.denoising` in `handleExposure()`:** `ZedCameraOne` already registers and applies `video.denoising` in `applyExposureCompensationAndDenoising()`, so mapping it in dynamic dispatch avoids restarting the camera on denoising changes.
    * **Force manual scalar on `auto_* -> false`:** In `applyWhiteBalance()`, `applyExposure()`, and `applyAnalogGain()`, marks the paired manual scalar dirty when `auto_*` transitions to `false` so a manual value equal to the previously stored parameter is still written to the SDK.
    * **Preserve explicit auto ranges:** In `applyExposure()` and `applyAnalogGain()`, skips resetting the auto range to `[28, 30000]` / `[1000, 16000]` when explicit range bounds are already dirty in the same update (including startup overrides on frame 0).
+   * **Rewrite the stored auto range on `auto_* -> true`:** In `applyExposure()` and `applyAnalogGain()`, when `auto_*` turns on while a range with `min != max` is stored, writes that range again instead of resetting it. Without this, a switch to manual and back to automatic within one grab period, with a manual value equal to the one the wrapper already held, raised the automatic analog gain ceiling to `16000` mdB.
 
 ### Rebasing the patch onto a newer wrapper commit
 
 1. Clone `https://github.com/stereolabs/zed-ros2-wrapper`, check out the target commit, and compare `git grep -n "exit(EXIT_FAILURE)" -- zed_components` against the site classification table in the header of `patches/zed-ros2-wrapper.patch`.
-2. Apply the three changes above to `zed_camera_component_main.cpp` and `zed_camera_one_component_main.cpp`. Confirm that `deInitNode()` remains idempotent when called in `initNode()` and again in the destructor, and that `git diff | grep -c "^+.*throw"` is `0`.
+2. Apply the multi-camera process safety changes above to `zed_camera_component_main.cpp` and `zed_camera_one_component_main.cpp`, and the `ZedCameraOne` dynamic video parameter fixes to `zed_camera_one_component_main.cpp` and `zed_camera_one_component_video.cpp`. Confirm that `deInitNode()` remains idempotent when called in `initNode()` and again in the destructor, and that `git diff | grep -c "^+.*throw"` is `0`.
 3. Export `git diff` to `flowstate_zed/patches/zed-ros2-wrapper.patch` (preserving the license and classification table header) and update `ZED_WRAPPER_COMMIT` (and `ZED_INTERFACES_COMMIT` if needed) in `flowstate_zed/docker/Dockerfile`.
-4. Verify `git apply --check`, build `zed_components`, and verify on hardware that open failures do not terminate the process and container shutdown exits with code `0`.
+4. Verify `git apply --check`, build `zed_components`, and verify on hardware that open failures do not terminate the process, that container shutdown exits with code `0`, and that the dynamic video parameters of a mono camera still take effect.
 
 ## Limitations
 
 * An unhandled crash (such as `SIGSEGV`) inside the ZED SDK or wrapper terminates `spawner_node` and restarts all cameras on the ZED Box via Docker's `unless-stopped` restart policy.
 * Flowstate's ROS camera service stamps captured images with the IPC receive clock and ignores the ROS header stamp, so the capture timestamp seen in Flowstate is the IPC receive time.
 * `capture_policy` and `timeout` in `Snapshot` requests are ignored; each call waits up to `5 s` (`8 s` during startup or a parameter-triggered restart) for a frame (or stamp-matched stereo pair) newer than the frame cached when the request arrived.
-* When an `AdapterNode` exits after the 15 s liveness timeout and is recreated by `SpawnerNode`, its parameters return to defaults (`auto_exposure: true`, `fps: 30.0`).
-* Camera discovery runs once at `SpawnerNode` startup because GMSL2 does not support hotplug and SDK enumeration can disturb active captures. A camera connected after startup requires a container restart; a camera disconnected while the driver is running remains in `/cameras/discover` and its adapter repeatedly respawns and fails until the camera is available again.
+* When an `AdapterNode` exits after the 15 s streaming liveness timeout (60 s during camera startup) and is recreated by `SpawnerNode`, its parameters return to defaults (`auto_exposure: true`, `fps: 30.0`).
+* Camera discovery repeats until it finds at least one camera and never runs again after that, because GMSL2 does not support hotplug and SDK enumeration can disturb active captures. A camera connected after the first camera is found requires a container restart; a camera disconnected while the driver is running remains in `/cameras/discover` and its adapter repeatedly respawns and fails until the camera is available again.
 * Only one `spawner_node` may run per Flowstate IPC because `/cameras/discover` is a single global service name.
+* On a mono camera (`zed_x_one_gs`), switching `auto_exposure` to `false` with a new `exposure` or `gain` and back to `true` within one grab period (33 ms at 30 fps) leaves the camera in manual exposure while `auto_exposure` reads `true`. The next parameter write corrects it.
 * **GMSL2 runtime cable unplug:** Unplugging a GMSL2 coax cable while streaming cuts Power-over-Coax (PoC) to that camera's `MAX9295` serializer and faults the shared `MAX9296` deserializer / Argus CSI channel on the ZED Box. While a wedged `nvargus-daemon` from a software crash is recovered automatically at container startup via `sl::Camera::reboot(sl::INPUT_TYPE::GMSL)`, a camera that lost PoC power requires `sudo systemctl restart zed_x_daemon.service` (or a host reboot) after replugging to reprogram its serializer over I2C.
 
 ## Tested hardware
 
-* Tested on `zed_x_nano` (serial `92232809`) and `zed_x_one_gs` (serial `301985430`) on a Stereolabs ZED Box Mini (NVIDIA Jetson Orin NX 16 GB, JetPack 7.2.1 / L4T R39.2.1, ZED SDK 5.5.0).
-* **`zed_x` and `zed_x_mini` were not tested on hardware.**
+* Tested on all four supported models: `zed_x`, `zed_x_mini`, `zed_x_nano`, and `zed_x_one_gs` on Stereolabs ZED Box hardware (JetPack 7.2.1 / L4T R39.2.1, ZED SDK 5.5).
+* Verified both multi-camera stereo/mono operation (four concurrent cameras including `zed_x_one_gs` dynamic parameters, rapid auto/manual toggle gain-cap retention, and `fps` restarts) and Flowstate IPC end-to-end capture on `zed_x_nano`.

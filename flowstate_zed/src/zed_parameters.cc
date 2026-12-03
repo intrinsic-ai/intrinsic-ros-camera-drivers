@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -95,13 +96,13 @@ std::vector<rclcpp::Parameter> MonoExposureParameters(bool auto_exposure,
 // with digital gain pinned at 1.
 std::vector<rclcpp::Parameter> StereoExposureParameters(
     bool auto_exposure, int64_t exposure_us, int64_t gain_mdb,
-    bool trim_auto_range_max) {
+    AutoRangeBound auto_range_bound) {
   int64_t exposure_min = exposure_us;
   int64_t exposure_max = exposure_us;
   int64_t gain_min = gain_mdb;
   int64_t gain_max = gain_mdb;
   if (auto_exposure) {
-    const int64_t trim = trim_auto_range_max ? 1 : 0;
+    const int64_t trim = auto_range_bound == AutoRangeBound::kTrimmed ? 1 : 0;
     exposure_min = kExposureMinUs;
     exposure_max = kExposureMaxUs - trim;
     gain_min = kGainMinMdb;
@@ -121,12 +122,13 @@ std::vector<rclcpp::Parameter> StereoExposureParameters(
 
 }  // namespace
 
-bool StereoAutoRangeState::Advance(bool auto_exposure) {
-  if (!last_auto_exposure && auto_exposure) {
-    trim_auto_range_max = !trim_auto_range_max;
+AutoRangeBound StereoAutoRangeState::Advance(bool auto_exposure) {
+  if (!last_auto_exposure_ && auto_exposure) {
+    bound_ = bound_ == AutoRangeBound::kFull ? AutoRangeBound::kTrimmed
+                                             : AutoRangeBound::kFull;
   }
-  last_auto_exposure = auto_exposure;
-  return trim_auto_range_max;
+  last_auto_exposure_ = auto_exposure;
+  return bound_;
 }
 
 int64_t SecondsToMicroseconds(double seconds) {
@@ -264,17 +266,13 @@ rcl_interfaces::msg::SetParametersResult ValidateCameraParameters(
   return result;
 }
 
-bool RequiresWrapperRestart(absl::Span<const rclcpp::Parameter> changed,
-                            int64_t running_fps, int64_t target_fps) {
-  return HasParameter(changed, "fps") && running_fps != target_fps;
-}
-
 std::vector<rclcpp::Parameter> BuildWrapperVideoParameters(
-    const CameraSettings& settings, bool stereo, bool trim_auto_range_max) {
+    const CameraSettings& settings, bool stereo,
+    AutoRangeBound auto_range_bound) {
   std::vector<rclcpp::Parameter> parameters =
       stereo ? StereoExposureParameters(settings.auto_exposure,
                                         settings.exposure_us, settings.gain_mdb,
-                                        trim_auto_range_max)
+                                        auto_range_bound)
              : MonoExposureParameters(settings.auto_exposure,
                                       settings.exposure_us, settings.gain_mdb);
 
@@ -299,8 +297,7 @@ std::vector<rclcpp::Parameter> BuildWrapperVideoParameters(
 
 std::vector<rclcpp::Parameter> DiffWrapperParameters(
     absl::Span<const rclcpp::Parameter> desired,
-    const std::function<rclcpp::ParameterValue(const std::string&)>&
-        get_current) {
+    absl::FunctionRef<rclcpp::ParameterValue(const std::string&)> get_current) {
   std::vector<rclcpp::Parameter> changes;
   for (const rclcpp::Parameter& parameter : desired) {
     if (get_current(parameter.get_name()) != parameter.get_parameter_value()) {
@@ -312,11 +309,11 @@ std::vector<rclcpp::Parameter> DiffWrapperParameters(
 
 rclcpp::NodeOptions BuildWrapperOptions(const DiscoveredCamera& camera,
                                         const CameraSettings& settings,
-                                        bool trim_auto_range_max) {
+                                        AutoRangeBound auto_range_bound) {
   rclcpp::NodeOptions options;
   options.use_intra_process_comms(true)
       .arguments({"--ros-args", "-r",
-                  absl::StrCat("__ns:=/zed/camera_", camera.serial), "-r",
+                  absl::StrCat("__ns:=", WrapperNamespace(camera)), "-r",
                   absl::StrCat("__node:=", kWrapperNodeName)})
       .append_parameter_override("general.camera_model", camera.wrapper_model)
       .append_parameter_override("general.camera_name",
@@ -344,8 +341,8 @@ rclcpp::NodeOptions BuildWrapperOptions(const DiscoveredCamera& camera,
         // grab rate.
         .append_parameter_override("general.pub_frame_rate", 0.0);
   }
-  for (const rclcpp::Parameter& parameter : BuildWrapperVideoParameters(
-           settings, camera.stereo, trim_auto_range_max)) {
+  for (const rclcpp::Parameter& parameter :
+       BuildWrapperVideoParameters(settings, camera.stereo, auto_range_bound)) {
     options.append_parameter_override(parameter.get_name(),
                                       parameter.get_parameter_value());
   }
