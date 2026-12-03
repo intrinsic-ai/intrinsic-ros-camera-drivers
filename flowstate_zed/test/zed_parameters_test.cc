@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -71,10 +72,10 @@ rclcpp::NodeOptions QuietNodeOptions() {
 }
 
 TEST(ZedParametersTest, UnitConversions) {
-  EXPECT_EQ(SecondsToMicroseconds(kExposureMinS), kExposureMinUs);
-  EXPECT_EQ(SecondsToMicroseconds(kExposureMaxS), kExposureMaxUs);
-  EXPECT_EQ(SecondsToMicroseconds(0.0299996), 30000);
-  EXPECT_EQ(SecondsToMicroseconds(0.0299994), 29999);
+  EXPECT_EQ(SecondsToMicroseconds(kExposureMinS), kExposureMin);
+  EXPECT_EQ(SecondsToMicroseconds(kExposureMaxS), kExposureMax);
+  EXPECT_EQ(SecondsToMicroseconds(0.0299996), std::chrono::microseconds{30000});
+  EXPECT_EQ(SecondsToMicroseconds(0.0299994), std::chrono::microseconds{29999});
   EXPECT_EQ(DecibelsToMillidecibels(kGainMinDb), kGainMinMdb);
   EXPECT_EQ(DecibelsToMillidecibels(1.5), kAutoGainMaxMdb);
   EXPECT_EQ(DecibelsToMillidecibels(1.5006), 1501);
@@ -115,7 +116,7 @@ TEST(ZedParametersTest, ReadCameraSettingsMapsEveryParameterToItsField) {
 
   const CameraSettings settings = ReadCameraSettings(node);
   EXPECT_FALSE(settings.auto_exposure);
-  EXPECT_EQ(settings.exposure_us, 12000);
+  EXPECT_EQ(settings.exposure, std::chrono::microseconds{12000});
   EXPECT_EQ(settings.gain_mdb, 2500);
   EXPECT_EQ(settings.fps, 60);
   EXPECT_EQ(settings.exposure_compensation, 61);
@@ -237,9 +238,9 @@ TEST(ZedParametersTest, StereoVideoParametersInAutomaticMode) {
       settings, /*stereo=*/true, AutoRangeBound::kFull));
   EXPECT_EQ(untrimmed.count("video.auto_exposure_gain"), 0u);
   EXPECT_EQ(untrimmed.at("video.auto_exposure_time_range_min").get<int64_t>(),
-            kExposureMinUs);
+            kExposureMin.count());
   EXPECT_EQ(untrimmed.at("video.auto_exposure_time_range_max").get<int64_t>(),
-            kExposureMaxUs);
+            kExposureMax.count());
   EXPECT_EQ(untrimmed.at("video.auto_analog_gain_range_min").get<int64_t>(),
             kGainMinMdb);
   EXPECT_EQ(untrimmed.at("video.auto_analog_gain_range_max").get<int64_t>(),
@@ -262,9 +263,9 @@ TEST(ZedParametersTest, StereoVideoParametersTrimTheAutomaticRanges) {
   const ParameterMap trimmed = ToMap(BuildWrapperVideoParameters(
       CameraSettings{}, /*stereo=*/true, AutoRangeBound::kTrimmed));
   EXPECT_EQ(trimmed.at("video.auto_exposure_time_range_min").get<int64_t>(),
-            kExposureMinUs);
+            kExposureMin.count());
   EXPECT_EQ(trimmed.at("video.auto_exposure_time_range_max").get<int64_t>(),
-            kExposureMaxUs - 1);
+            kExposureMax.count() - 1);
   EXPECT_EQ(trimmed.at("video.auto_analog_gain_range_min").get<int64_t>(),
             kGainMinMdb);
   EXPECT_EQ(trimmed.at("video.auto_analog_gain_range_max").get<int64_t>(),
@@ -274,7 +275,7 @@ TEST(ZedParametersTest, StereoVideoParametersTrimTheAutomaticRanges) {
 TEST(ZedParametersTest, StereoVideoParametersInManualMode) {
   CameraSettings settings;
   settings.auto_exposure = false;
-  settings.exposure_us = 12345;
+  settings.exposure = std::chrono::microseconds{12345};
   settings.gain_mdb = 4500;
   settings.auto_white_balance = false;
   settings.white_balance_100k = 52;
@@ -301,9 +302,9 @@ TEST(ZedParametersTest, MonoVideoParametersInAutomaticMode) {
   EXPECT_TRUE(automatic.at("video.auto_exposure").get<bool>());
   EXPECT_EQ(automatic.count("video.exposure_time"), 0u);
   EXPECT_EQ(automatic.at("video.auto_exposure_time_range_min").get<int64_t>(),
-            kExposureMinUs);
+            kExposureMin.count());
   EXPECT_EQ(automatic.at("video.auto_exposure_time_range_max").get<int64_t>(),
-            kExposureMaxUs);
+            kExposureMax.count());
   EXPECT_TRUE(automatic.at("video.auto_analog_gain").get<bool>());
   EXPECT_EQ(automatic.count("video.analog_gain"), 0u);
   EXPECT_EQ(automatic.at("video.auto_analog_gain_range_min").get<int64_t>(),
@@ -325,7 +326,7 @@ TEST(ZedParametersTest, MonoVideoParametersInAutomaticMode) {
 TEST(ZedParametersTest, MonoVideoParametersInManualMode) {
   CameraSettings settings;
   settings.auto_exposure = false;
-  settings.exposure_us = 8000;
+  settings.exposure = std::chrono::microseconds{8000};
   settings.gain_mdb = 3000;
   settings.auto_white_balance = false;
   settings.white_balance_100k = 48;
@@ -388,7 +389,7 @@ TEST(ZedParametersTest, BuildWrapperOptionsForAStereoCamera) {
   // The stereo wrapper has no video.auto_exposure switch of its own.
   EXPECT_EQ(overrides.count("video.auto_exposure"), 0u);
   EXPECT_EQ(overrides.at("video.auto_exposure_time_range_max").get<int64_t>(),
-            kExposureMaxUs);
+            kExposureMax.count());
 }
 
 TEST(ZedParametersTest, BuildWrapperOptionsPassesTheTrimFlagOn) {
@@ -397,7 +398,7 @@ TEST(ZedParametersTest, BuildWrapperOptionsPassesTheTrimFlagOn) {
 
   const ParameterMap overrides = ToMap(options.parameter_overrides());
   EXPECT_EQ(overrides.at("video.auto_exposure_time_range_max").get<int64_t>(),
-            kExposureMaxUs - 1);
+            kExposureMax.count() - 1);
   EXPECT_EQ(overrides.at("video.auto_analog_gain_range_max").get<int64_t>(),
             kAutoGainMaxMdb - 1);
 }

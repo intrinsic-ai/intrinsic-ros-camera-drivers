@@ -15,8 +15,10 @@
 #include "flowstate_zed/zed_parameters.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -61,9 +63,8 @@ rcl_interfaces::msg::ParameterDescriptor IntegerDescriptor(
 // exposure to [28, 30000] us and analog gain to [1000, kAutoGainMaxMdb] mdB.
 // patches/zed-ros2-wrapper.patch fixes ZedCameraOne so auto -> manual writes
 // equal values cleanly and auto range overrides are not reset to 16000 mdB.
-std::vector<rclcpp::Parameter> MonoExposureParameters(bool auto_exposure,
-                                                      int64_t exposure_us,
-                                                      int64_t gain_mdb) {
+std::vector<rclcpp::Parameter> MonoExposureParameters(
+    bool auto_exposure, std::chrono::microseconds exposure, int64_t gain_mdb) {
   std::vector<rclcpp::Parameter> parameters;
   parameters.emplace_back("video.auto_digital_gain", false);
   parameters.emplace_back("video.digital_gain", kManualDigitalGain);
@@ -74,16 +75,17 @@ std::vector<rclcpp::Parameter> MonoExposureParameters(bool auto_exposure,
   if (auto_exposure) {
     parameters.emplace_back("video.auto_exposure", true);
     parameters.emplace_back("video.auto_exposure_time_range_min",
-                            kExposureMinUs);
+                            static_cast<int64_t>(kExposureMin.count()));
     parameters.emplace_back("video.auto_exposure_time_range_max",
-                            kExposureMaxUs);
+                            static_cast<int64_t>(kExposureMax.count()));
     parameters.emplace_back("video.auto_analog_gain", true);
     parameters.emplace_back("video.auto_analog_gain_range_min", kGainMinMdb);
     parameters.emplace_back("video.auto_analog_gain_range_max",
                             kAutoGainMaxMdb);
   } else {
     parameters.emplace_back("video.auto_exposure", false);
-    parameters.emplace_back("video.exposure_time", exposure_us);
+    parameters.emplace_back("video.exposure_time",
+                            static_cast<int64_t>(exposure.count()));
     parameters.emplace_back("video.auto_analog_gain", false);
     parameters.emplace_back("video.analog_gain", gain_mdb);
   }
@@ -95,22 +97,24 @@ std::vector<rclcpp::Parameter> MonoExposureParameters(bool auto_exposure,
 // [x, x] range; automatic uses [28, 30000] us and [1000, kAutoGainMaxMdb] mdB
 // with digital gain pinned at 1.
 std::vector<rclcpp::Parameter> StereoExposureParameters(
-    bool auto_exposure, int64_t exposure_us, int64_t gain_mdb,
+    bool auto_exposure, std::chrono::microseconds exposure, int64_t gain_mdb,
     AutoRangeBound auto_range_bound) {
-  int64_t exposure_min = exposure_us;
-  int64_t exposure_max = exposure_us;
+  std::chrono::microseconds exposure_min = exposure;
+  std::chrono::microseconds exposure_max = exposure;
   int64_t gain_min = gain_mdb;
   int64_t gain_max = gain_mdb;
   if (auto_exposure) {
     const int64_t trim = auto_range_bound == AutoRangeBound::kTrimmed ? 1 : 0;
-    exposure_min = kExposureMinUs;
-    exposure_max = kExposureMaxUs - trim;
+    exposure_min = kExposureMin;
+    exposure_max = kExposureMax - std::chrono::microseconds{trim};
     gain_min = kGainMinMdb;
     gain_max = kAutoGainMaxMdb - trim;
   }
   std::vector<rclcpp::Parameter> parameters;
-  parameters.emplace_back("video.auto_exposure_time_range_min", exposure_min);
-  parameters.emplace_back("video.auto_exposure_time_range_max", exposure_max);
+  parameters.emplace_back("video.auto_exposure_time_range_min",
+                          static_cast<int64_t>(exposure_min.count()));
+  parameters.emplace_back("video.auto_exposure_time_range_max",
+                          static_cast<int64_t>(exposure_max.count()));
   parameters.emplace_back("video.auto_analog_gain_range_min", gain_min);
   parameters.emplace_back("video.auto_analog_gain_range_max", gain_max);
   parameters.emplace_back("video.auto_digital_gain_range_min",
@@ -131,8 +135,9 @@ AutoRangeBound StereoAutoRangeState::Advance(bool auto_exposure) {
   return bound_;
 }
 
-int64_t SecondsToMicroseconds(double seconds) {
-  return std::llround(seconds * 1e6);
+std::chrono::microseconds SecondsToMicroseconds(double seconds) {
+  return std::chrono::round<std::chrono::microseconds>(
+      std::chrono::duration<double>(seconds));
 }
 
 int64_t DecibelsToMillidecibels(double decibels) {
@@ -225,7 +230,7 @@ CameraSettings ReadCameraSettings(const rclcpp::Node& node) {
   });
   return {
       .auto_exposure = params[0].as_bool(),
-      .exposure_us = SecondsToMicroseconds(params[1].as_double()),
+      .exposure = SecondsToMicroseconds(params[1].as_double()),
       .gain_mdb = DecibelsToMillidecibels(params[2].as_double()),
       .fps = std::llround(params[3].as_double()),
       .exposure_compensation = params[4].as_int(),
@@ -270,11 +275,11 @@ std::vector<rclcpp::Parameter> BuildWrapperVideoParameters(
     const CameraSettings& settings, bool stereo,
     AutoRangeBound auto_range_bound) {
   std::vector<rclcpp::Parameter> parameters =
-      stereo ? StereoExposureParameters(settings.auto_exposure,
-                                        settings.exposure_us, settings.gain_mdb,
-                                        auto_range_bound)
-             : MonoExposureParameters(settings.auto_exposure,
-                                      settings.exposure_us, settings.gain_mdb);
+      stereo
+          ? StereoExposureParameters(settings.auto_exposure, settings.exposure,
+                                     settings.gain_mdb, auto_range_bound)
+          : MonoExposureParameters(settings.auto_exposure, settings.exposure,
+                                   settings.gain_mdb);
 
   parameters.emplace_back("video.exposure_compensation",
                           settings.exposure_compensation);
@@ -299,11 +304,11 @@ std::vector<rclcpp::Parameter> DiffWrapperParameters(
     absl::Span<const rclcpp::Parameter> desired,
     absl::FunctionRef<rclcpp::ParameterValue(const std::string&)> get_current) {
   std::vector<rclcpp::Parameter> changes;
-  for (const rclcpp::Parameter& parameter : desired) {
-    if (get_current(parameter.get_name()) != parameter.get_parameter_value()) {
-      changes.push_back(parameter);
-    }
-  }
+  std::ranges::copy_if(desired, std::back_inserter(changes),
+                       [&get_current](const rclcpp::Parameter& parameter) {
+                         return get_current(parameter.get_name()) !=
+                                parameter.get_parameter_value();
+                       });
   return changes;
 }
 

@@ -18,6 +18,7 @@
 #ifndef FLOWSTATE_ZED_ZED_PARAMETERS_H_
 #define FLOWSTATE_ZED_ZED_PARAMETERS_H_
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -36,10 +37,12 @@ namespace flowstate_zed {
 inline constexpr absl::string_view kWrapperFrameRate =
     "general.grab_frame_rate";
 
-inline constexpr int64_t kExposureMinUs = 28;
-inline constexpr int64_t kExposureMaxUs = 30000;
-inline constexpr double kExposureMinS = kExposureMinUs * 1e-6;
-inline constexpr double kExposureMaxS = kExposureMaxUs * 1e-6;
+inline constexpr std::chrono::microseconds kExposureMin{28};
+inline constexpr std::chrono::microseconds kExposureMax{30000};
+inline constexpr double kExposureMinS =
+    std::chrono::duration<double>(kExposureMin).count();
+inline constexpr double kExposureMaxS =
+    std::chrono::duration<double>(kExposureMax).count();
 inline constexpr int64_t kGainMinMdb = 1000;
 inline constexpr int64_t kGainMaxMdb = 16000;
 inline constexpr double kGainMinDb = kGainMinMdb * 1e-3;
@@ -86,7 +89,7 @@ inline constexpr int64_t kAutoGainMaxMdb = 1500;
 // wrapper's units where they differ.
 struct CameraSettings {
   bool auto_exposure = true;
-  int64_t exposure_us = kExposureMaxUs;
+  std::chrono::microseconds exposure = kExposureMax;
   int64_t gain_mdb = kGainMinMdb;
   int64_t fps = static_cast<int64_t>(kFpsDefault);
   int64_t exposure_compensation = kExposureCompensationDefault;
@@ -131,7 +134,7 @@ class StereoAutoRangeState {
 };
 
 // Round to the nearest integer unit.
-[[nodiscard]] int64_t SecondsToMicroseconds(double seconds);
+[[nodiscard]] std::chrono::microseconds SecondsToMicroseconds(double seconds);
 [[nodiscard]] int64_t DecibelsToMillidecibels(double decibels);
 
 // Returns true if `parameters` holds a parameter called `name`.
