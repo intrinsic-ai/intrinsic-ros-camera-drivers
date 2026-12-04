@@ -178,6 +178,23 @@ TEST(ZedParametersTest, ValidateCameraParametersChecksFpsAndFiniteness) {
                   .successful);
 }
 
+TEST(ZedParametersTest, ValidateCameraParametersChecksEveryParameterOfABatch) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double infinity = std::numeric_limits<double>::infinity();
+  EXPECT_FALSE(
+      ValidateCameraParameters({rclcpp::Parameter("auto_exposure", false),
+                                rclcpp::Parameter("fps", kFps30),
+                                rclcpp::Parameter("exposure", 0.015),
+                                rclcpp::Parameter("gain", infinity)})
+          .successful);
+  EXPECT_FALSE(ValidateCameraParameters({rclcpp::Parameter("gain", 2.5),
+                                         rclcpp::Parameter("exposure", nan)})
+                   .successful);
+  EXPECT_FALSE(ValidateCameraParameters({rclcpp::Parameter("denoising", 80),
+                                         rclcpp::Parameter("fps", 45.0)})
+                   .successful);
+}
+
 TEST(ZedParametersTest, ValidateCameraParametersAcceptsIntegersAndBooleans) {
   EXPECT_TRUE(
       ValidateCameraParameters({rclcpp::Parameter("auto_exposure", false),
@@ -220,6 +237,9 @@ TEST(ZedParametersTest, StereoAutoRangeStateResetSetsTheModeWithoutFlipping) {
   EXPECT_EQ(state.bound(), AutoRangeBound::kFull);
   EXPECT_EQ(state.Advance(/*auto_exposure=*/true), AutoRangeBound::kTrimmed);
 
+  // Back in manual mode, a reset to automatic records the mode without the
+  // flip that Advance() would make.
+  EXPECT_EQ(state.Advance(/*auto_exposure=*/false), AutoRangeBound::kTrimmed);
   state.Reset(/*auto_exposure=*/true);
   EXPECT_EQ(state.bound(), AutoRangeBound::kTrimmed);
   EXPECT_EQ(state.Advance(/*auto_exposure=*/true), AutoRangeBound::kTrimmed);
@@ -378,13 +398,26 @@ TEST(ZedParametersTest, BuildWrapperOptionsForAStereoCamera) {
   const ParameterMap overrides = ToMap(options.parameter_overrides());
   EXPECT_EQ(overrides.at("general.camera_model").get<std::string>(),
             "zedxnano");
+  EXPECT_EQ(overrides.at("general.camera_name").get<std::string>(),
+            "zed_92232809");
   EXPECT_EQ(overrides.at("general.serial_number").get<int64_t>(), 92232809);
+  EXPECT_EQ(overrides.at("general.grab_resolution").get<std::string>(),
+            "HD1200");
+  EXPECT_EQ(overrides.at("general.pub_resolution").get<std::string>(),
+            "NATIVE");
   EXPECT_EQ(overrides.at(std::string(kWrapperFrameRate)).get<int64_t>(), 60);
   EXPECT_FALSE(overrides.at("general.self_calib").get<bool>());
   EXPECT_DOUBLE_EQ(overrides.at("general.pub_frame_rate").get<double>(), 0.0);
+  EXPECT_FALSE(overrides.at("general.publish_status").get<bool>());
+  EXPECT_FALSE(overrides.at("sensors.publish_imu").get<bool>());
   EXPECT_TRUE(overrides.at("video.publish_raw").get<bool>());
   EXPECT_TRUE(overrides.at("video.enable_24bit_output").get<bool>());
   EXPECT_TRUE(overrides.at("video.publish_left_right").get<bool>());
+  EXPECT_FALSE(overrides.at("video.publish_rgb").get<bool>());
+  EXPECT_EQ(overrides.at("depth.depth_mode").get<std::string>(), "NONE");
+  EXPECT_FALSE(overrides.at("depth.publish_depth_map").get<bool>());
+  EXPECT_FALSE(overrides.at("depth.publish_point_cloud").get<bool>());
+  EXPECT_FALSE(overrides.at("pos_tracking.pos_tracking_enabled").get<bool>());
   EXPECT_EQ(overrides.at("video.denoising").get<int64_t>(), 33);
   // The stereo wrapper has no video.auto_exposure switch of its own.
   EXPECT_EQ(overrides.count("video.auto_exposure"), 0u);
@@ -417,9 +450,26 @@ TEST(ZedParametersTest, BuildWrapperOptionsForAMonoCamera) {
   const ParameterMap overrides = ToMap(options.parameter_overrides());
   EXPECT_EQ(overrides.at("general.camera_model").get<std::string>(),
             "zedxonegs");
+  EXPECT_EQ(overrides.at("general.camera_name").get<std::string>(),
+            "zed_301985430");
   EXPECT_EQ(overrides.at("general.serial_number").get<int64_t>(), 301985430);
+  EXPECT_EQ(overrides.at("general.grab_resolution").get<std::string>(),
+            "HD1200");
+  EXPECT_EQ(overrides.at("general.pub_resolution").get<std::string>(),
+            "NATIVE");
+  EXPECT_FALSE(overrides.at("general.publish_status").get<bool>());
+  EXPECT_FALSE(overrides.at("sensors.publish_imu").get<bool>());
+  EXPECT_TRUE(overrides.at("video.publish_raw").get<bool>());
+  EXPECT_TRUE(overrides.at("video.enable_24bit_output").get<bool>());
+  // The stereo-only overrides are left out.
   EXPECT_EQ(overrides.count("general.self_calib"), 0u);
+  EXPECT_EQ(overrides.count("general.pub_frame_rate"), 0u);
   EXPECT_EQ(overrides.count("video.publish_left_right"), 0u);
+  EXPECT_EQ(overrides.count("video.publish_rgb"), 0u);
+  EXPECT_EQ(overrides.count("depth.depth_mode"), 0u);
+  EXPECT_EQ(overrides.count("depth.publish_depth_map"), 0u);
+  EXPECT_EQ(overrides.count("depth.publish_point_cloud"), 0u);
+  EXPECT_EQ(overrides.count("pos_tracking.pos_tracking_enabled"), 0u);
   EXPECT_EQ(overrides.at("video.denoising").get<int64_t>(), 33);
   // The mono form of the exposure settings, with the automatic gain cap.
   EXPECT_TRUE(overrides.at("video.auto_exposure").get<bool>());

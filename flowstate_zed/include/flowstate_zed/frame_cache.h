@@ -143,8 +143,9 @@ class FrameCache {
     return stop_requested_;
   }
 
-  // Returns true once at least one valid frame (or stamp-matched stereo pair)
-  // and matching CameraInfo have arrived.
+  // Returns true while a frame (or stamp-matched stereo pair) and the
+  // CameraInfo of every sensor are cached. A snapshot moves the frame out, so
+  // this is false again until the next frame arrives.
   [[nodiscard]] bool HasFirstFrame() const {
     absl::MutexLock lock(&mutex_);
     if (!left_frame_ || !left_info_) return false;
@@ -203,19 +204,17 @@ class FrameCache {
   absl::StatusOr<SnapshotData> WaitAndTakeSnapshot(
       absl::Duration image_deadline, absl::Duration startup_deadline) {
     absl::MutexLock lock(&mutex_);
-    std::optional<uint64_t> seq_at_call;
-    if (!restarting_ && wrapper_ready_ && left_seq_ > restart_seq_) {
-      seq_at_call = left_seq_;
-    }
+    const uint64_t seq_at_call = left_seq_;
+    const bool streaming =
+        !restarting_ && wrapper_ready_ && left_seq_ > restart_seq_;
     const absl::Duration deadline =
-        seq_at_call ? image_deadline : startup_deadline;
+        streaming ? image_deadline : startup_deadline;
     const auto fresh = [this, seq_at_call]()
                            ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
                              if (stop_requested_) return true;
                              if (restarting_ || !wrapper_ready_) return false;
                              if (!left_frame_ || !left_info_) return false;
-                             if (seq_at_call && left_seq_ <= *seq_at_call)
-                               return false;
+                             if (left_seq_ <= seq_at_call) return false;
                              if (!stereo_) return true;
                              return right_frame_ && right_info_ &&
                                     left_frame_->stamp == right_frame_->stamp;

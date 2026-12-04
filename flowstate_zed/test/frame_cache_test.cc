@@ -24,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -62,6 +63,14 @@ std::unique_ptr<CameraInfo> MakeInfo() {
   return info;
 }
 
+// CameraInfo that names its sensor, so a copy taken from the wrong sensor
+// shows.
+std::unique_ptr<CameraInfo> MakeInfo(std::string frame_id) {
+  std::unique_ptr<CameraInfo> info = MakeInfo();
+  info->header.frame_id = std::move(frame_id);
+  return info;
+}
+
 // Feeds a cache from a second thread for as long as it lives, so a wait that
 // starts at any moment is followed by a newer frame. Frame n has id n and a
 // left stamp of n seconds; its right frame is stamped `right_lag` seconds
@@ -75,6 +84,7 @@ class FrameProducer {
             if (stereo) {
               cache.OnRightImage(Frame(id), Stamp(id - right_lag));
             }
+            ++frames_;
             std::this_thread::yield();
           }
         }) {}
@@ -85,8 +95,12 @@ class FrameProducer {
   FrameProducer(const FrameProducer&) = delete;
   FrameProducer& operator=(const FrameProducer&) = delete;
 
+  // Number of frames (or stereo pairs) fed so far.
+  int frames() const { return frames_; }
+
  private:
   std::atomic<bool> stop_{false};
+  std::atomic<int> frames_{0};
   std::thread thread_;
 };
 
@@ -134,9 +148,115 @@ TEST(FrameCacheTest, MonoSnapshotTakesAFrameNewerThanTheLastOneSeen) {
   ASSERT_TRUE(snap.ok()) << snap.status();
   EXPECT_GE(snap->left.frame->id, 100);
   EXPECT_EQ(snap->stamp, Stamp(snap->left.frame->id));
+  EXPECT_EQ(snap->left.info.width, 1920u);
+  EXPECT_EQ(snap->left.info.height, 1200u);
   EXPECT_EQ(rclcpp::Time(snap->left.info.header.stamp, RCL_ROS_TIME),
             snap->stamp);
   EXPECT_FALSE(snap->right.has_value());
+}
+
+TEST(FrameCacheTest, SnapshotStartedBeforeTheWrapperIsReadyWaitsForANewFrame) {
+  Cache cache(/*stereo=*/false);
+  cache.OnLeftInfo(MakeInfo());
+  cache.OnLeftImage(Frame(1), Stamp(1), Steady(1));
+
+  std::atomic<bool> started{false};
+  std::future<absl::StatusOr<Cache::SnapshotData>> pending =
+      std::async(std::launch::async, [&cache, &started]() {
+        started = true;
+        return cache.WaitAndTakeSnapshot(absl::Seconds(30), absl::Seconds(30));
+      });
+  while (!started) std::this_thread::yield();
+  // Nothing can end the wait before the wrapper is ready. This also gives the
+  // call time to block.
+  EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(50)),
+            std::future_status::timeout);
+
+  // Frame 1 arrived before the call, so becoming ready does not end the wait.
+  cache.SetWrapperReady(true);
+  EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(50)),
+            std::future_status::timeout);
+
+  int last_id = 1;
+  while (pending.wait_for(std::chrono::milliseconds(5)) !=
+         std::future_status::ready) {
+    ++last_id;
+    cache.OnLeftImage(Frame(last_id), Stamp(last_id), Steady(last_id));
+  }
+  const absl::StatusOr<Cache::SnapshotData> snap = pending.get();
+  ASSERT_TRUE(snap.ok()) << snap.status();
+  EXPECT_GE(snap->left.frame->id, 2);
+}
+
+TEST(FrameCacheTest, SnapshotWaitsForTheWrapperToBeReadyDespiteANewFrame) {
+  Cache cache(/*stereo=*/false);
+  cache.OnLeftInfo(MakeInfo());
+
+  std::atomic<bool> started{false};
+  std::future<absl::StatusOr<Cache::SnapshotData>> pending =
+      std::async(std::launch::async, [&cache, &started]() {
+        started = true;
+        return cache.WaitAndTakeSnapshot(absl::Seconds(30), absl::Seconds(30));
+      });
+  while (!started) std::this_thread::yield();
+
+  // A frame newer than the call does not end the wait while the wrapper is
+  // not ready.
+  cache.OnLeftImage(Frame(1), Stamp(1), Steady(1));
+  EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(50)),
+            std::future_status::timeout);
+
+  cache.SetWrapperReady(true);
+  int last_id = 1;
+  while (pending.wait_for(std::chrono::milliseconds(5)) !=
+         std::future_status::ready) {
+    ++last_id;
+    cache.OnLeftImage(Frame(last_id), Stamp(last_id), Steady(last_id));
+  }
+  const absl::StatusOr<Cache::SnapshotData> snap = pending.get();
+  ASSERT_TRUE(snap.ok()) << snap.status();
+  EXPECT_GE(snap->left.frame->id, 1);
+}
+
+TEST(FrameCacheTest, MonoFrameWithoutCameraInfoIsNotReturned) {
+  Cache cache(/*stereo=*/false);
+  cache.OnLeftImage(Frame(1), Stamp(1), Steady(1));
+  EXPECT_FALSE(cache.HasFirstFrame());
+  cache.SetWrapperReady(true);
+
+  absl::StatusOr<Cache::SnapshotData> snap;
+  int frames_during_wait = 0;
+  {
+    const FrameProducer producer(cache, /*first_id=*/100, /*stereo=*/false);
+    const int frames_before = producer.frames();
+    snap = cache.WaitAndTakeSnapshot(absl::Milliseconds(50),
+                                     absl::Milliseconds(50));
+    frames_during_wait = producer.frames() - frames_before;
+  }
+  EXPECT_EQ(snap.status().code(), absl::StatusCode::kDeadlineExceeded);
+  // New frames arrived, so only the missing CameraInfo held the wait back.
+  EXPECT_GT(frames_during_wait, 0);
+}
+
+TEST(FrameCacheTest, StereoPairWithoutRightCameraInfoIsNotReturned) {
+  Cache cache(/*stereo=*/true);
+  cache.OnLeftInfo(MakeInfo());
+  cache.OnLeftImage(Frame(1), Stamp(1), Steady(1));
+  cache.OnRightImage(Frame(1), Stamp(1));
+  EXPECT_FALSE(cache.HasFirstFrame());
+  cache.SetWrapperReady(true);
+
+  absl::StatusOr<Cache::SnapshotData> snap;
+  int frames_during_wait = 0;
+  {
+    const FrameProducer producer(cache, /*first_id=*/100, /*stereo=*/true);
+    const int frames_before = producer.frames();
+    snap = cache.WaitAndTakeSnapshot(absl::Milliseconds(50),
+                                     absl::Milliseconds(50));
+    frames_during_wait = producer.frames() - frames_before;
+  }
+  EXPECT_EQ(snap.status().code(), absl::StatusCode::kDeadlineExceeded);
+  EXPECT_GT(frames_during_wait, 0);
 }
 
 TEST(FrameCacheTest, BackToBackSnapshotWaitsForANewerFrameAndHandlesClockStep) {
@@ -209,8 +329,8 @@ TEST(FrameCacheTest, StereoSnapshotRejectsMismatchedStamps) {
 
 TEST(FrameCacheTest, StereoSnapshotReturnsAMatchedPairStampedAlike) {
   Cache cache(/*stereo=*/true);
-  cache.OnLeftInfo(MakeInfo());
-  cache.OnRightInfo(MakeInfo());
+  cache.OnLeftInfo(MakeInfo("left_optical"));
+  cache.OnRightInfo(MakeInfo("right_optical"));
   cache.SetWrapperReady(true);
 
   absl::StatusOr<Cache::SnapshotData> snap;
@@ -223,6 +343,11 @@ TEST(FrameCacheTest, StereoSnapshotReturnsAMatchedPairStampedAlike) {
   ASSERT_TRUE(snap->right.has_value());
   ASSERT_NE(snap->right->frame, nullptr);
   EXPECT_EQ(snap->left.frame->id, snap->right->frame->id);
+  EXPECT_EQ(snap->stamp, Stamp(snap->left.frame->id));
+  EXPECT_EQ(snap->left.info.header.frame_id, "left_optical");
+  EXPECT_EQ(snap->left.info.width, 1920u);
+  EXPECT_EQ(snap->right->info.header.frame_id, "right_optical");
+  EXPECT_EQ(snap->right->info.width, 1920u);
   EXPECT_EQ(rclcpp::Time(snap->left.info.header.stamp, RCL_ROS_TIME),
             snap->stamp);
   EXPECT_EQ(rclcpp::Time(snap->right->info.header.stamp, RCL_ROS_TIME),
@@ -303,6 +428,7 @@ TEST(FrameCacheTest, RequestStopWakesABlockedCameraInfoWait) {
   // Nothing can end the wait yet. This also gives it time to block.
   EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(50)),
             std::future_status::timeout);
+  EXPECT_FALSE(cache.IsStopRequested());
 
   cache.RequestStop();
 

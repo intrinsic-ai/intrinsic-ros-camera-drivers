@@ -370,6 +370,9 @@ void AdapterNode::SpinSubscriptions(rclcpp::Executor& executor,
   } catch (const std::exception& e) {
     if (rclcpp::ok()) {
       RCLCPP_ERROR(get_logger(), "Subscription executor failed: %s", e.what());
+      // Nothing spins the subscriptions any more. End the adapter so that the
+      // spawner replaces it.
+      cache_.RequestStop();
     }
   }
   absl::MutexLock lock(&drain_mutex_);

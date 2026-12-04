@@ -131,7 +131,7 @@ Each `/<driver_type>_<serial>` adapter node (e.g. `/zed_x_nano_92232809`, `/zed_
 
 Notes on parameter behavior:
 
-* ISP digital gain is pinned at `1` (`video.auto_digital_gain: false` and `video.auto_digital_gain_range: [1, 1]`) in both automatic and manual modes (matching `common_mono.yaml` and `zedx_ar0234.isp`).
+* ISP digital gain is pinned at `1` in both automatic and manual modes (matching `common_mono.yaml` and `zedx_ar0234.isp`): `video.auto_digital_gain_range_min` and `video.auto_digital_gain_range_max` are `1` on every model, and a mono camera also gets `video.auto_digital_gain: false` and `video.digital_gain: 1`.
 * In `auto_exposure: true` mode, automatic analog gain is capped at `1.5` dB (`1500` mdB) so the Argus AEC/AGC loop uses shutter time up to `30` ms before raising sensor gain. When `auto_exposure` is `false`, manual `exposure` and `gain` (`1.0` to `16.0` dB) are applied directly.
 * All four `AR0234` models share the `0.000028` to `0.030` s exposure range and `1.0` dB minimum default analog gain (`1000` mdB).
 * Changing `fps` destroys and recreates the in-process wrapper component while preserving all current video and ISP settings (~5.1 s to first snapshot on stereo, ~2.4 s on mono). `Describe` returns cached sensor calibration immediately and `Snapshot` waits up to `8` s for the first frame of the new wrapper. Setting `fps` to its current value is a no-op.

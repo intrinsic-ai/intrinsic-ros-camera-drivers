@@ -164,6 +164,19 @@ TEST(CameraDiscoveryTest, SettleDevicesWaitsForTheCameraCountToRepeat) {
   EXPECT_EQ(run.reboots, 0);
 }
 
+TEST(CameraDiscoveryTest, SettleDevicesReturnsTheSmallerSettledPass) {
+  // A camera seen in pass 0 is gone in passes 1 and 2. The settled pass wins
+  // over the larger pass that the fallback still holds.
+  const SettleRun run = RunSettle({
+      {{MakeCamera(1), MakeCamera(2)}, false},
+      {{MakeCamera(1)}, false},
+  });
+
+  EXPECT_EQ(Serials(run.result), (std::vector<uint32_t>{1}));
+  EXPECT_EQ(run.passes, 3);
+  EXPECT_EQ(run.reboots, 0);
+}
+
 TEST(CameraDiscoveryTest, SettleDevicesDropsDeadCameraAfterReboot) {
   // Pass 0 sees two cameras, one of them unavailable, and triggers the reset.
   // Passes 1 and 2 settle on the one camera that came back.
@@ -315,6 +328,52 @@ TEST(CameraDiscoveryTest, SettleDevicesDiscardsPassWhenNoLongerOk) {
 
   EXPECT_TRUE(result.empty());
   EXPECT_EQ(reboots, 0);
+}
+
+TEST(CameraDiscoveryTest, SettleDevicesDiscardsASettledPassWhenNoLongerOk) {
+  // The second pass would confirm the first, but shutdown begins while it is
+  // being enumerated.
+  bool ok = true;
+  int passes = 0;
+  const auto enumerate = [&](int) {
+    if (++passes == 2) ok = false;
+    return DiscoveryPass{{MakeCamera(1)}, false};
+  };
+  const auto reboot = []() {};
+  const auto sleep = [](std::chrono::milliseconds) { return true; };
+  const auto is_ok = [&]() { return ok; };
+  const std::vector<DiscoveredCamera> result =
+      SettleDevices({.enumerate_pass = enumerate,
+                     .reboot_gmsl = reboot,
+                     .sleep_while_ok = sleep,
+                     .is_ok = is_ok},
+                    kConfig);
+
+  EXPECT_TRUE(result.empty());
+  EXPECT_EQ(passes, 2);
+}
+
+TEST(CameraDiscoveryTest, SettleDevicesDropsTheFallbackWhenNoLongerOk) {
+  // Shutdown begins during the wait after the first pass. The camera that
+  // pass put into the fallback is not reported.
+  bool ok = true;
+  const auto enumerate = [](int) {
+    return DiscoveryPass{{MakeCamera(1)}, false};
+  };
+  const auto reboot = []() {};
+  const auto sleep = [&](std::chrono::milliseconds) {
+    ok = false;
+    return true;
+  };
+  const auto is_ok = [&]() { return ok; };
+  const std::vector<DiscoveredCamera> result =
+      SettleDevices({.enumerate_pass = enumerate,
+                     .reboot_gmsl = reboot,
+                     .sleep_while_ok = sleep,
+                     .is_ok = is_ok},
+                    kConfig);
+
+  EXPECT_TRUE(result.empty());
 }
 
 TEST(CameraDiscoveryTest, SettleDevicesStopsWhenSleepIsInterrupted) {
