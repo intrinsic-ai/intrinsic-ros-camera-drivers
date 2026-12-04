@@ -20,7 +20,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -34,8 +33,7 @@ constexpr SettleConfig kConfig{.max_attempts = 5,
                                .retry_delay = std::chrono::milliseconds(2000)};
 
 DiscoveredCamera MakeCamera(uint32_t serial_number) {
-  return {.serial = std::to_string(serial_number),
-          .serial_number = serial_number};
+  return {.serial_number = serial_number, .model = CameraModel::kZedXNano};
 }
 
 std::vector<uint32_t> Serials(const std::vector<DiscoveredCamera>& cameras) {
@@ -55,7 +53,9 @@ struct SettleRun {
   Delays sleeps;
 };
 
-SettleRun RunSettle(const std::vector<DiscoveryPass>& script) {
+// `reset_starts` is what the reset callback reports back.
+SettleRun RunSettle(const std::vector<DiscoveryPass>& script,
+                    bool reset_starts = true) {
   SettleRun run;
   const auto enumerate = [&](int attempt) {
     ++run.passes;
@@ -63,7 +63,10 @@ SettleRun RunSettle(const std::vector<DiscoveryPass>& script) {
         std::min(static_cast<size_t>(attempt), script.size() - 1);
     return script[index];
   };
-  const auto reboot = [&]() { ++run.reboots; };
+  const auto reboot = [&]() {
+    ++run.reboots;
+    return reset_starts;
+  };
   const auto sleep = [&](std::chrono::milliseconds delay) {
     run.sleeps.push_back(delay);
     return true;
@@ -77,39 +80,32 @@ SettleRun RunSettle(const std::vector<DiscoveryPass>& script) {
   return run;
 }
 
-TEST(CameraDiscoveryTest, ClassifiesAllSupportedModelsAndRejectsUnsupported) {
-  const std::optional<DiscoveredCamera> zedx =
-      ClassifyDevice({100, CameraModel::kZedX, true});
-  ASSERT_TRUE(zedx.has_value());
-  EXPECT_EQ(zedx->serial, "100");
-  EXPECT_EQ(zedx->serial_number, 100u);
-  EXPECT_EQ(zedx->driver_type, "zed_x");
-  EXPECT_EQ(zedx->wrapper_model, "zedx");
-  EXPECT_TRUE(zedx->stereo);
+TEST(CameraDiscoveryTest, ModelHelpersCoverEveryModel) {
+  EXPECT_EQ(DriverType(CameraModel::kZedX), "zed_x");
+  EXPECT_EQ(WrapperModel(CameraModel::kZedX), "zedx");
+  EXPECT_TRUE(IsStereo(CameraModel::kZedX));
 
-  const std::optional<DiscoveredCamera> zedxm =
-      ClassifyDevice({101, CameraModel::kZedXMini, true});
-  ASSERT_TRUE(zedxm.has_value());
-  EXPECT_EQ(zedxm->driver_type, "zed_x_mini");
-  EXPECT_EQ(zedxm->wrapper_model, "zedxm");
-  EXPECT_TRUE(zedxm->stereo);
+  EXPECT_EQ(DriverType(CameraModel::kZedXMini), "zed_x_mini");
+  EXPECT_EQ(WrapperModel(CameraModel::kZedXMini), "zedxm");
+  EXPECT_TRUE(IsStereo(CameraModel::kZedXMini));
 
-  const std::optional<DiscoveredCamera> nano =
-      ClassifyDevice({102, CameraModel::kZedXNano, true});
-  ASSERT_TRUE(nano.has_value());
-  EXPECT_EQ(nano->driver_type, "zed_x_nano");
-  EXPECT_EQ(nano->wrapper_model, "zedxnano");
-  EXPECT_TRUE(nano->stereo);
+  EXPECT_EQ(DriverType(CameraModel::kZedXNano), "zed_x_nano");
+  EXPECT_EQ(WrapperModel(CameraModel::kZedXNano), "zedxnano");
+  EXPECT_TRUE(IsStereo(CameraModel::kZedXNano));
 
-  const std::optional<DiscoveredCamera> one =
-      ClassifyDevice({103, CameraModel::kZedXOneGs, true});
-  ASSERT_TRUE(one.has_value());
-  EXPECT_EQ(one->driver_type, "zed_x_one_gs");
-  EXPECT_EQ(one->wrapper_model, "zedxonegs");
-  EXPECT_FALSE(one->stereo);
+  EXPECT_EQ(DriverType(CameraModel::kZedXOneGs), "zed_x_one_gs");
+  EXPECT_EQ(WrapperModel(CameraModel::kZedXOneGs), "zedxonegs");
+  EXPECT_FALSE(IsStereo(CameraModel::kZedXOneGs));
 
-  EXPECT_FALSE(
-      ClassifyDevice({104, CameraModel::kUnsupported, true}).has_value());
+  EXPECT_EQ(DriverType(CameraModel::kUnsupported), "");
+  EXPECT_EQ(WrapperModel(CameraModel::kUnsupported), "");
+  EXPECT_FALSE(IsStereo(CameraModel::kUnsupported));
+}
+
+TEST(CameraDiscoveryTest, SerialIsTheDecimalSerialNumber) {
+  EXPECT_EQ(
+      Serial({.serial_number = 301985430, .model = CameraModel::kZedXOneGs}),
+      "301985430");
 }
 
 TEST(CameraDiscoveryTest, CollectSupportedDeduplicatesAndSkipsUnsupported) {
@@ -120,7 +116,9 @@ TEST(CameraDiscoveryTest, CollectSupportedDeduplicatesAndSkipsUnsupported) {
       {30, CameraModel::kZedXOneGs, true},
   };
   const DiscoveryPass pass = CollectSupportedDevices(raw);
-  EXPECT_EQ(Serials(pass.cameras), (std::vector<uint32_t>{10, 30}));
+  ASSERT_EQ(Serials(pass.cameras), (std::vector<uint32_t>{10, 30}));
+  EXPECT_EQ(pass.cameras[0].model, CameraModel::kZedXNano);
+  EXPECT_EQ(pass.cameras[1].model, CameraModel::kZedXOneGs);
   EXPECT_FALSE(pass.any_unavailable);
 }
 
@@ -206,6 +204,36 @@ TEST(CameraDiscoveryTest, SettleDevicesFallbackForgetsPassesBeforeTheReboot) {
   });
 
   EXPECT_TRUE(run.result.empty());
+  EXPECT_EQ(run.passes, kConfig.max_attempts);
+}
+
+TEST(CameraDiscoveryTest, SettleDevicesFallbackKeepsPassesIfNoResetStarted) {
+  // The reset callback reports that it did not start a reset, so the two
+  // cameras seen before it are still the best answer.
+  const SettleRun run = RunSettle(
+      {
+          {{MakeCamera(1), MakeCamera(2)}, true},
+          {},
+      },
+      /*reset_starts=*/false);
+
+  EXPECT_EQ(Serials(run.result), (std::vector<uint32_t>{1, 2}));
+  EXPECT_EQ(run.passes, kConfig.max_attempts);
+  EXPECT_EQ(run.reboots, 1);
+}
+
+TEST(CameraDiscoveryTest, SettleDevicesFallbackPrefersTheLatestOfEqualPasses) {
+  // Every pass after the reset has one unavailable camera, a different one
+  // each time. The last pass wins.
+  const SettleRun run = RunSettle({
+      {},
+      {{MakeCamera(1)}, true},
+      {{MakeCamera(2)}, true},
+      {{MakeCamera(3)}, true},
+      {{MakeCamera(4)}, true},
+  });
+
+  EXPECT_EQ(Serials(run.result), (std::vector<uint32_t>{4}));
   EXPECT_EQ(run.passes, kConfig.max_attempts);
 }
 
@@ -295,7 +323,10 @@ TEST(CameraDiscoveryTest, SettleDevicesDoesNotRebootAfterTheLastAttempt) {
   const auto enumerate = [](int) {
     return DiscoveryPass{{MakeCamera(1)}, true};
   };
-  const auto reboot = [&]() { ++reboots; };
+  const auto reboot = [&]() {
+    ++reboots;
+    return true;
+  };
   const auto sleep = [](std::chrono::milliseconds) { return true; };
   const auto is_ok = []() { return true; };
   const std::vector<DiscoveredCamera> result =
@@ -316,7 +347,10 @@ TEST(CameraDiscoveryTest, SettleDevicesDiscardsPassWhenNoLongerOk) {
     ok = false;
     return DiscoveryPass{{MakeCamera(1)}, true};
   };
-  const auto reboot = [&]() { ++reboots; };
+  const auto reboot = [&]() {
+    ++reboots;
+    return true;
+  };
   const auto sleep = [](std::chrono::milliseconds) { return true; };
   const auto is_ok = [&]() { return ok; };
   const std::vector<DiscoveredCamera> result =
@@ -339,7 +373,7 @@ TEST(CameraDiscoveryTest, SettleDevicesDiscardsASettledPassWhenNoLongerOk) {
     if (++passes == 2) ok = false;
     return DiscoveryPass{{MakeCamera(1)}, false};
   };
-  const auto reboot = []() {};
+  const auto reboot = []() { return true; };
   const auto sleep = [](std::chrono::milliseconds) { return true; };
   const auto is_ok = [&]() { return ok; };
   const std::vector<DiscoveredCamera> result =
@@ -360,7 +394,7 @@ TEST(CameraDiscoveryTest, SettleDevicesDropsTheFallbackWhenNoLongerOk) {
   const auto enumerate = [](int) {
     return DiscoveryPass{{MakeCamera(1)}, false};
   };
-  const auto reboot = []() {};
+  const auto reboot = []() { return true; };
   const auto sleep = [&](std::chrono::milliseconds) {
     ok = false;
     return true;
@@ -382,7 +416,7 @@ TEST(CameraDiscoveryTest, SettleDevicesStopsWhenSleepIsInterrupted) {
     ++passes;
     return DiscoveryPass{{MakeCamera(1)}, false};
   };
-  const auto reboot = []() {};
+  const auto reboot = []() { return true; };
   const auto sleep = [](std::chrono::milliseconds) { return false; };
   const auto is_ok = []() { return true; };
   const std::vector<DiscoveredCamera> result =
@@ -397,8 +431,10 @@ TEST(CameraDiscoveryTest, SettleDevicesStopsWhenSleepIsInterrupted) {
 }
 
 TEST(CameraDiscoveryTest, TopicHelpers) {
-  const DiscoveredCamera stereo{.serial = "92232809", .stereo = true};
-  const DiscoveredCamera mono{.serial = "301985430", .stereo = false};
+  const DiscoveredCamera stereo{.serial_number = 92232809,
+                                .model = CameraModel::kZedXNano};
+  const DiscoveredCamera mono{.serial_number = 301985430,
+                              .model = CameraModel::kZedXOneGs};
 
   EXPECT_EQ(WrapperNamespace(stereo), "/zed/camera_92232809");
   EXPECT_EQ(WrapperNamespace(mono), "/zed/camera_301985430");

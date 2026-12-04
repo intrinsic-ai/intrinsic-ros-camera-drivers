@@ -60,6 +60,10 @@ class AdapterNode final : public flowstate_common::BaseAdapterNode {
   // Adapter and wrapper lifecycle.
   absl::Status Main() override;
   absl::Status RunExecutors();
+  // Logs `status`, records it as the reason this adapter ends (the first one
+  // wins), and stops the adapter. Main() returns the recorded status.
+  void Fail(absl::Status status) ABSL_LOCKS_EXCLUDED(failure_mutex_);
+  // Fails if the wrapper is already running.
   absl::Status StartWrapper() ABSL_LOCKS_EXCLUDED(wrapper_mutex_);
   // Stops the wrapper and returns once its camera is closed, or after a
   // timeout with a warning.
@@ -100,9 +104,9 @@ class AdapterNode final : public flowstate_common::BaseAdapterNode {
   const DiscoveredCamera camera_;
 
   // Lock order: NodeParameters::mutex_ (inside rclcpp) -> wrapper_mutex_ ->
-  // pending_mutex_. `pending_mutex_`, `drain_mutex_`, and FrameCache's own
-  // mutex are leaf locks and never acquire another mutex. `executor_mutex_`
-  // is held only around calls into FrameCache.
+  // pending_mutex_. `pending_mutex_`, `drain_mutex_`, `failure_mutex_`, and
+  // FrameCache's own mutex are leaf locks and never acquire another mutex.
+  // `executor_mutex_` is held only around calls into FrameCache.
   absl::Mutex wrapper_mutex_;
   std::shared_ptr<rclcpp::Node> wrapper_ ABSL_GUARDED_BY(wrapper_mutex_);
   std::shared_ptr<absl::Notification> wrapper_closed_
@@ -127,6 +131,10 @@ class AdapterNode final : public flowstate_common::BaseAdapterNode {
 
   absl::Mutex executor_mutex_;
   rclcpp::Executor* active_executor_ ABSL_GUARDED_BY(executor_mutex_) = nullptr;
+
+  absl::Mutex failure_mutex_;
+  // Ok unless Fail() was called.
+  absl::Status failure_ ABSL_GUARDED_BY(failure_mutex_);
 
   FrameCache<stereolabs::StampedSlMat> cache_;
   // Written once in Main() before StartWrapper() and read-only afterward.

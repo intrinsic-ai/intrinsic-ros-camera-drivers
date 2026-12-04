@@ -21,7 +21,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -48,14 +47,26 @@ struct RawDevice {
   bool available = false;
 };
 
-// One supported ZED X camera ready to be managed by an AdapterNode.
+// One supported ZED X camera ready to be managed by an AdapterNode. `model` is
+// never kUnsupported.
 struct DiscoveredCamera {
-  std::string serial;          // Decimal serial number.
-  uint32_t serial_number = 0;  // Numeric serial number.
-  std::string driver_type;     // Flowstate driver_type and node prefix.
-  std::string wrapper_model;   // Wrapper `general.camera_model` value.
-  bool stereo = true;          // False for ZED X One models.
+  uint32_t serial_number = 0;
+  CameraModel model = CameraModel::kUnsupported;
 };
+
+// False for ZED X One models and for kUnsupported.
+[[nodiscard]] bool IsStereo(CameraModel model);
+
+// Flowstate driver_type and adapter node name prefix of `model` (for example
+// `zed_x_nano`). Empty for kUnsupported.
+[[nodiscard]] std::string DriverType(CameraModel model);
+
+// The wrapper's `general.camera_model` value for `model` (for example
+// `zedxnano`). Empty for kUnsupported.
+[[nodiscard]] std::string WrapperModel(CameraModel model);
+
+// Decimal serial number of `camera`: its Flowstate camera id.
+[[nodiscard]] std::string Serial(const DiscoveredCamera& camera);
 
 // The supported cameras seen in one enumeration pass.
 struct DiscoveryPass {
@@ -73,20 +84,19 @@ struct SettleConfig {
   std::chrono::milliseconds retry_delay{2000};
 };
 
-// Maps a supported ZED X device to a DiscoveredCamera, or nullopt if
-// unsupported.
-[[nodiscard]] std::optional<DiscoveredCamera> ClassifyDevice(
-    const RawDevice& device);
-
 // Filters `devices` to supported models and deduplicates by `serial_number`.
 // A device that reports serial number 0 is left out, because the wrapper reads
 // serial number 0 as "open any camera".
 [[nodiscard]] DiscoveryPass CollectSupportedDevices(
     absl::Span<const RawDevice> devices);
 
+// The members do not own what they refer to. Build this struct in the
+// SettleDevices() call itself, or from callables that outlive that call: a
+// named SettleCallbacks built from temporary lambdas dangles.
 struct SettleCallbacks {
   absl::FunctionRef<DiscoveryPass(int attempt)> enumerate_pass;
-  absl::FunctionRef<void()> reboot_gmsl;
+  // Starts a GMSL reset. Returns false if it did not start one.
+  absl::FunctionRef<bool()> reboot_gmsl;
   absl::FunctionRef<bool(std::chrono::milliseconds)> sleep_while_ok;
   absl::FunctionRef<bool()> is_ok;
 };
@@ -96,12 +106,13 @@ struct SettleCallbacks {
 // every camera AVAILABLE in both.
 //
 // After the first pass that is empty or has an unavailable camera, calls
-// `callbacks.reboot_gmsl` once if another attempt remains, and forgets the
-// passes before the reset.
+// `callbacks.reboot_gmsl` once if another attempt remains. If that started a
+// reset, forgets the passes before it.
 //
 // If the attempts run out, returns the largest pass since the reset (if there
-// was one), preferring passes whose cameras were all AVAILABLE. That pass can
-// contain unavailable cameras, and is empty if no such pass saw a camera.
+// was one), preferring passes whose cameras were all AVAILABLE and, among
+// equals, the latest. That pass can contain unavailable cameras, and is empty
+// if no such pass saw a camera.
 //
 // Returns {} if `callbacks.is_ok()` or `callbacks.sleep_while_ok()` returns
 // false.

@@ -172,10 +172,10 @@ absl::StatusOr<ImageSnapshot> BuildImageSnapshot(
 
 AdapterNode::AdapterNode(const DiscoveredCamera& camera)
     : flowstate_common::BaseAdapterNode(
-          camera.serial, {}, camera.driver_type,
+          Serial(camera), {}, DriverType(camera.model),
           rclcpp::NodeOptions().use_intra_process_comms(true)),
       camera_(camera),
-      cache_(camera.stereo) {
+      cache_(IsStereo(camera.model)) {
   DeclareParameters();
   Subscribe();
   CreateFlowstateServices();
@@ -229,7 +229,7 @@ void AdapterNode::Subscribe() {
       InfoTopic(color_topic), kSubscriptionQueueDepth,
       [this](CameraInfo::UniquePtr msg) { cache_.OnLeftInfo(std::move(msg)); },
       options);
-  if (!camera_.stereo) return;
+  if (!IsStereo(camera_.model)) return;
 
   const std::string right_topic = RightImageTopic(camera_);
   right_image_sub_ = create_subscription<SlImageAdapter>(
@@ -250,7 +250,7 @@ std::string AdapterNode::ColorImageTopic() const {
 }
 
 absl::Status AdapterNode::Main() {
-  if (camera_.stereo) {
+  if (IsStereo(camera_.model)) {
     // Before the wrapper opens the camera: only one handle can hold it.
     absl::StatusOr<geometry_msgs::msg::Transform> pose =
         ReadRightSensorPose(camera_.serial_number);
@@ -264,12 +264,31 @@ absl::Status AdapterNode::Main() {
     return absl::OkStatus();
   }
   if (absl::Status start_status = StartWrapper(); !start_status.ok()) {
+    // Leaves no wrapper thread or wrapper state behind, whichever way the
+    // start failed.
+    StopWrapper();
     return rclcpp::ok() ? start_status : absl::OkStatus();
   }
 
   const absl::Status status = RunExecutors();
   StopWrapper();
-  return status;
+  if (!status.ok()) {
+    return status;
+  }
+  absl::MutexLock lock(&failure_mutex_);
+  return failure_;
+}
+
+void AdapterNode::Fail(absl::Status status) {
+  RCLCPP_ERROR(get_logger(), "%s. Stopping adapter.",
+               std::string(status.message()).c_str());
+  {
+    absl::MutexLock lock(&failure_mutex_);
+    if (failure_.ok()) {
+      failure_ = std::move(status);
+    }
+  }
+  cache_.RequestStop();
 }
 
 absl::Status AdapterNode::RunExecutors() {
@@ -295,9 +314,11 @@ absl::Status AdapterNode::RunExecutors() {
                   silent_for = cache_.SilentFor(
                       std::chrono::steady_clock::now(), kLivenessTimeout,
                       kStartupLivenessTimeout)) {
-            RCLCPP_ERROR(get_logger(), "No image for %.0f s. Stopping adapter.",
-                         std::chrono::duration<double>(*silent_for).count());
-            cache_.RequestStop();
+            Fail(absl::DeadlineExceededError(absl::StrCat(
+                "No image for ",
+                std::chrono::duration_cast<std::chrono::seconds>(*silent_for)
+                    .count(),
+                " s")));
           }
           if (cache_.IsStopRequested()) {
             sub_stop = true;
@@ -369,10 +390,10 @@ void AdapterNode::SpinSubscriptions(rclcpp::Executor& executor,
     }
   } catch (const std::exception& e) {
     if (rclcpp::ok()) {
-      RCLCPP_ERROR(get_logger(), "Subscription executor failed: %s", e.what());
       // Nothing spins the subscriptions any more. End the adapter so that the
       // spawner replaces it.
-      cache_.RequestStop();
+      Fail(absl::InternalError(
+          absl::StrCat("Subscription executor failed: ", e.what())));
     }
   }
   absl::MutexLock lock(&drain_mutex_);
@@ -398,6 +419,12 @@ absl::Status AdapterNode::StartWrapper() {
   // Snapshot adapter parameters before locking wrapper_mutex_ so we preserve
   // the strict lock order NodeParameters::mutex_ -> wrapper_mutex_.
   const CameraSettings settings = ReadCameraSettings(*this);
+
+  absl::MutexLock lock(&wrapper_mutex_);
+  if (wrapper_thread_.joinable()) {
+    // Assigning to a joinable std::thread ends the process.
+    return absl::FailedPreconditionError("Wrapper is already running");
+  }
   AutoRangeBound auto_range_bound = AutoRangeBound::kFull;
   {
     absl::MutexLock pending_lock(&pending_mutex_);
@@ -406,7 +433,6 @@ absl::Status AdapterNode::StartWrapper() {
     auto_range_bound = stereo_auto_range_.bound();
   }
 
-  absl::MutexLock lock(&wrapper_mutex_);
   try {
     wrapper_fps_ = settings.fps;
     const rclcpp::NodeOptions options =
@@ -418,7 +444,7 @@ absl::Status AdapterNode::StartWrapper() {
       delete node;
       closed->Notify();
     };
-    if (camera_.stereo) {
+    if (IsStereo(camera_.model)) {
       wrapper_.reset(new stereolabs::ZedCamera(options), notify_closed);
     } else {
       wrapper_.reset(new stereolabs::ZedCameraOne(options), notify_closed);
@@ -465,10 +491,10 @@ void AdapterNode::SpinWrapper(rclcpp::Executor& executor,
     }
   } catch (const std::exception& e) {
     if (rclcpp::ok()) {
-      RCLCPP_ERROR(get_logger(), "Wrapper executor failed: %s", e.what());
       // Nothing spins the wrapper any more. End the adapter so that the
       // spawner replaces it.
-      cache_.RequestStop();
+      Fail(absl::InternalError(
+          absl::StrCat("Wrapper executor failed: ", e.what())));
     }
   }
 }
@@ -526,7 +552,7 @@ AdapterNode::BuildDescribeResponse() {
     return info.status();
   }
   snapshot_interfaces::srv::Describe::Response response;
-  if (!camera_.stereo) {
+  if (!IsStereo(camera_.model)) {
     response.sensors.push_back(
         BuildSensorInformation(info->left_info, "rgb", ColorImageTopic()));
     return response;
@@ -559,7 +585,7 @@ AdapterNode::BuildSnapshotResponse() {
     return left.status();
   }
   response.images.push_back(std::move(*left));
-  if (!camera_.stereo) {
+  if (!IsStereo(camera_.model)) {
     return response;
   }
   if (!snap->right) {
@@ -603,10 +629,10 @@ void AdapterNode::RestartWrapper() {
   if (cache_.IsStopRequested() || !rclcpp::ok()) return;
   if (absl::Status start_status = StartWrapper(); !start_status.ok()) {
     if (rclcpp::ok()) {
-      RCLCPP_ERROR(get_logger(), "%s",
-                   std::string(start_status.message()).c_str());
+      Fail(std::move(start_status));
+    } else {
+      cache_.RequestStop();
     }
-    cache_.RequestStop();
   }
 }
 
@@ -625,12 +651,12 @@ void AdapterNode::SyncWrapperParameters(const CameraSettings& settings) {
 void AdapterNode::ApplyVideoSettingsToWrapper(rclcpp::Node& wrapper,
                                               const CameraSettings& settings) {
   AutoRangeBound auto_range_bound = AutoRangeBound::kFull;
-  if (camera_.stereo) {
+  if (IsStereo(camera_.model)) {
     absl::MutexLock pending_lock(&pending_mutex_);
     auto_range_bound = stereo_auto_range_.Advance(settings.auto_exposure);
   }
-  const std::vector<rclcpp::Parameter> desired =
-      BuildWrapperVideoParameters(settings, camera_.stereo, auto_range_bound);
+  const std::vector<rclcpp::Parameter> desired = BuildWrapperVideoParameters(
+      settings, IsStereo(camera_.model), auto_range_bound);
   try {
     const std::vector<rclcpp::Parameter> changes =
         DiffWrapperParameters(desired, [&wrapper](const std::string& name) {

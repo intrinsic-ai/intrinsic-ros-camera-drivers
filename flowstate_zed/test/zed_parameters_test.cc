@@ -42,19 +42,11 @@ ParameterMap ToMap(const std::vector<rclcpp::Parameter>& parameters) {
 }
 
 DiscoveredCamera StereoCamera() {
-  return {.serial = "92232809",
-          .serial_number = 92232809,
-          .driver_type = "zed_x_nano",
-          .wrapper_model = "zedxnano",
-          .stereo = true};
+  return {.serial_number = 92232809, .model = CameraModel::kZedXNano};
 }
 
 DiscoveredCamera MonoCamera() {
-  return {.serial = "301985430",
-          .serial_number = 301985430,
-          .driver_type = "zed_x_one_gs",
-          .wrapper_model = "zedxonegs",
-          .stereo = false};
+  return {.serial_number = 301985430, .model = CameraModel::kZedXOneGs};
 }
 
 // Keeps ROS initialized for the lifetime of a node declared after it.

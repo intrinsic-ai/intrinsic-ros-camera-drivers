@@ -103,7 +103,7 @@ std::vector<DiscoveredCamera> EnumerateCameras(const rclcpp::Logger& logger,
   };
 
   const auto reboot_gmsl = [&logger, allow_gmsl_reset]() {
-    if (!allow_gmsl_reset) return;
+    if (!allow_gmsl_reset) return false;
     RCLCPP_WARN(logger,
                 "GMSL camera unavailable or missing at startup; resetting "
                 "Argus via ZEDX_Daemon");
@@ -111,6 +111,8 @@ std::vector<DiscoveredCamera> EnumerateCameras(const rclcpp::Logger& logger,
     if (err != sl::ERROR_CODE::SUCCESS) {
       RCLCPP_WARN(logger, "GMSL reset returned %s", sl::toString(err).c_str());
     }
+    // A reset that reports an error can still have restarted cameras.
+    return true;
   };
 
   std::vector<DiscoveredCamera> cameras =
@@ -124,8 +126,8 @@ std::vector<DiscoveredCamera> EnumerateCameras(const rclcpp::Logger& logger,
     return cameras;
   }
   for (const DiscoveredCamera& camera : cameras) {
-    RCLCPP_INFO(logger, "Found %s camera %s", camera.driver_type.c_str(),
-                camera.serial.c_str());
+    RCLCPP_INFO(logger, "Found %s camera %s", DriverType(camera.model).c_str(),
+                Serial(camera).c_str());
   }
   return cameras;
 }
@@ -145,8 +147,8 @@ SpawnerNode::SpawnerNode() : rclcpp::Node("zed_spawner") {
         response->cameras.reserve(cameras_.size());
         for (const DiscoveredCamera& discovered : cameras_) {
           snapshot_interfaces::msg::DiscoveredCamera camera;
-          camera.driver_type = discovered.driver_type;
-          camera.camera_id = discovered.serial;
+          camera.driver_type = DriverType(discovered.model);
+          camera.camera_id = Serial(discovered);
           response->cameras.push_back(std::move(camera));
         }
         response->success = true;
@@ -210,11 +212,12 @@ std::vector<DiscoveredCamera> SpawnerNode::ReapExitedAndCollectMissing() {
       it = spawned_nodes_.erase(it);
     }
     for (const DiscoveredCamera& camera : cameras_) {
+      const std::string serial = Serial(camera);
       const bool spawned = std::ranges::any_of(
-          spawned_nodes_, [&camera](const std::shared_ptr<AdapterNode>& node) {
-            return node->GetSerial() == camera.serial;
+          spawned_nodes_, [&serial](const std::shared_ptr<AdapterNode>& node) {
+            return node->GetSerial() == serial;
           });
-      const auto cooldown = respawn_after_.find(camera.serial);
+      const auto cooldown = respawn_after_.find(serial);
       const bool cooling_down =
           cooldown != respawn_after_.end() && now < cooldown->second;
       if (!spawned && !cooling_down) {
@@ -232,8 +235,9 @@ void SpawnerNode::UpdateCameras() {
 
   for (const DiscoveredCamera& camera : ReapExitedAndCollectMissing()) {
     if (!rclcpp::ok()) return;
+    const std::string serial = Serial(camera);
     RCLCPP_INFO(get_logger(), "Spawning adapter for %s camera %s",
-                camera.driver_type.c_str(), camera.serial.c_str());
+                DriverType(camera.model).c_str(), serial.c_str());
     try {
       std::shared_ptr<AdapterNode> node = std::make_shared<AdapterNode>(camera);
       absl::MutexLock lock(&nodes_mutex_);
@@ -242,7 +246,7 @@ void SpawnerNode::UpdateCameras() {
       // For example when rclcpp is shut down meanwhile. The timer will retry
       // this camera on its next pass.
       RCLCPP_ERROR(get_logger(), "Could not create adapter for camera %s: %s",
-                   camera.serial.c_str(), e.what());
+                   serial.c_str(), e.what());
     }
   }
 }

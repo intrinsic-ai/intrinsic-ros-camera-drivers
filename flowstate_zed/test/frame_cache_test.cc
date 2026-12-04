@@ -358,7 +358,7 @@ TEST(FrameCacheTest, DescribeNeedsBothInfosOfAStereoCamera) {
   Cache cache(/*stereo=*/true);
   cache.OnLeftInfo(MakeInfo());
   EXPECT_EQ(cache.WaitForCameraInfo(absl::Milliseconds(30)).status().code(),
-            absl::StatusCode::kUnavailable);
+            absl::StatusCode::kDeadlineExceeded);
 
   cache.OnRightInfo(MakeInfo());
   const absl::StatusOr<Cache::DescribeData> info =
@@ -436,7 +436,7 @@ TEST(FrameCacheTest, RequestStopWakesABlockedCameraInfoWait) {
   ASSERT_EQ(pending.wait_for(std::chrono::seconds(10)),
             std::future_status::ready);
   const absl::StatusOr<Cache::DescribeData> info = pending.get();
-  // A timeout is Unavailable too; the message tells them apart.
+  // A timeout would be DeadlineExceeded.
   EXPECT_EQ(info.status().code(), absl::StatusCode::kUnavailable);
   EXPECT_EQ(info.status().message(), "Adapter stopping");
   EXPECT_TRUE(cache.IsStopRequested());

@@ -29,39 +29,59 @@
 
 namespace flowstate_zed {
 
-std::optional<DiscoveredCamera> ClassifyDevice(const RawDevice& device) {
-  DiscoveredCamera camera;
-  camera.serial = std::to_string(device.serial_number);
-  camera.serial_number = device.serial_number;
-  switch (device.model) {
+bool IsStereo(CameraModel model) {
+  switch (model) {
     case CameraModel::kZedX:
-      camera.driver_type = "zed_x";
-      camera.wrapper_model = "zedx";
-      return camera;
     case CameraModel::kZedXMini:
-      camera.driver_type = "zed_x_mini";
-      camera.wrapper_model = "zedxm";
-      return camera;
     case CameraModel::kZedXNano:
-      camera.driver_type = "zed_x_nano";
-      camera.wrapper_model = "zedxnano";
-      return camera;
+      return true;
     case CameraModel::kZedXOneGs:
-      camera.driver_type = "zed_x_one_gs";
-      camera.wrapper_model = "zedxonegs";
-      camera.stereo = false;
-      return camera;
     case CameraModel::kUnsupported:
-      return std::nullopt;
+      return false;
   }
-  return std::nullopt;
+  return false;
+}
+
+std::string DriverType(CameraModel model) {
+  switch (model) {
+    case CameraModel::kZedX:
+      return "zed_x";
+    case CameraModel::kZedXMini:
+      return "zed_x_mini";
+    case CameraModel::kZedXNano:
+      return "zed_x_nano";
+    case CameraModel::kZedXOneGs:
+      return "zed_x_one_gs";
+    case CameraModel::kUnsupported:
+      return "";
+  }
+  return "";
+}
+
+std::string WrapperModel(CameraModel model) {
+  switch (model) {
+    case CameraModel::kZedX:
+      return "zedx";
+    case CameraModel::kZedXMini:
+      return "zedxm";
+    case CameraModel::kZedXNano:
+      return "zedxnano";
+    case CameraModel::kZedXOneGs:
+      return "zedxonegs";
+    case CameraModel::kUnsupported:
+      return "";
+  }
+  return "";
+}
+
+std::string Serial(const DiscoveredCamera& camera) {
+  return std::to_string(camera.serial_number);
 }
 
 DiscoveryPass CollectSupportedDevices(absl::Span<const RawDevice> devices) {
   DiscoveryPass pass;
   for (const RawDevice& device : devices) {
-    std::optional<DiscoveredCamera> camera = ClassifyDevice(device);
-    if (!camera) continue;
+    if (device.model == CameraModel::kUnsupported) continue;
     if (device.serial_number == 0) {
       pass.any_unavailable = true;
       continue;
@@ -70,11 +90,12 @@ DiscoveryPass CollectSupportedDevices(absl::Span<const RawDevice> devices) {
       pass.any_unavailable = true;
     }
     const bool known =
-        std::ranges::any_of(pass.cameras, [&camera](const DiscoveredCamera& c) {
-          return c.serial_number == camera->serial_number;
+        std::ranges::any_of(pass.cameras, [&device](const DiscoveredCamera& c) {
+          return c.serial_number == device.serial_number;
         });
     if (!known) {
-      pass.cameras.push_back(std::move(*camera));
+      pass.cameras.push_back(
+          {.serial_number = device.serial_number, .model = device.model});
     }
   }
   return pass;
@@ -107,8 +128,9 @@ bool PrepareNextAttempt(bool ready, bool* reset_attempted,
                         const SettleConfig& config) {
   if (!ready && !*reset_attempted) {
     *reset_attempted = true;
-    callbacks.reboot_gmsl();
-    fallback->Clear();
+    if (callbacks.reboot_gmsl()) {
+      fallback->Clear();
+    }
   }
   return callbacks.sleep_while_ok(ready ? config.settle_delay
                                         : config.retry_delay);
@@ -148,12 +170,13 @@ std::vector<DiscoveredCamera> SettleDevices(const SettleCallbacks& callbacks,
 }
 
 std::string WrapperNamespace(const DiscoveredCamera& camera) {
-  return absl::StrCat("/zed/camera_", camera.serial);
+  return absl::StrCat("/zed/camera_", camera.serial_number);
 }
 
 std::string ColorImageTopic(const DiscoveredCamera& camera) {
   return absl::StrCat(WrapperNamespace(camera), "/", kWrapperNodeName,
-                      camera.stereo ? "/left" : "/rgb", "/color/raw/image");
+                      IsStereo(camera.model) ? "/left" : "/rgb",
+                      "/color/raw/image");
 }
 
 std::string RightImageTopic(const DiscoveredCamera& camera) {

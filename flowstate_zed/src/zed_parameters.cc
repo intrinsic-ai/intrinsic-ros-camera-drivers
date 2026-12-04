@@ -26,6 +26,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "flowstate_zed/camera_discovery.h"
 #include "rcl_interfaces/msg/floating_point_range.hpp"
 #include "rcl_interfaces/msg/integer_range.hpp"
 #include "rcl_interfaces/msg/parameter_descriptor.hpp"
@@ -320,9 +321,10 @@ rclcpp::NodeOptions BuildWrapperOptions(const DiscoveredCamera& camera,
       .arguments({"--ros-args", "-r",
                   absl::StrCat("__ns:=", WrapperNamespace(camera)), "-r",
                   absl::StrCat("__node:=", kWrapperNodeName)})
-      .append_parameter_override("general.camera_model", camera.wrapper_model)
+      .append_parameter_override("general.camera_model",
+                                 WrapperModel(camera.model))
       .append_parameter_override("general.camera_name",
-                                 absl::StrCat("zed_", camera.serial))
+                                 absl::StrCat("zed_", camera.serial_number))
       .append_parameter_override("general.serial_number",
                                  static_cast<int64_t>(camera.serial_number))
       .append_parameter_override("general.grab_resolution", "HD1200")
@@ -333,7 +335,8 @@ rclcpp::NodeOptions BuildWrapperOptions(const DiscoveredCamera& camera,
       .append_parameter_override("video.enable_24bit_output", true)
       .append_parameter_override("sensors.publish_imu", false)
       .append_parameter_override("general.publish_status", false);
-  if (camera.stereo) {
+  const bool stereo = IsStereo(camera.model);
+  if (stereo) {
     options.append_parameter_override("video.publish_left_right", true)
         .append_parameter_override("video.publish_rgb", false)
         .append_parameter_override("depth.depth_mode", "NONE")
@@ -347,7 +350,7 @@ rclcpp::NodeOptions BuildWrapperOptions(const DiscoveredCamera& camera,
         .append_parameter_override("general.pub_frame_rate", 0.0);
   }
   for (const rclcpp::Parameter& parameter :
-       BuildWrapperVideoParameters(settings, camera.stereo, auto_range_bound)) {
+       BuildWrapperVideoParameters(settings, stereo, auto_range_bound)) {
     options.append_parameter_override(parameter.get_name(),
                                       parameter.get_parameter_value());
   }

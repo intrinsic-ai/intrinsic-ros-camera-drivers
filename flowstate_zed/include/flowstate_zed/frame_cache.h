@@ -170,8 +170,9 @@ class FrameCache {
   }
 
   // Waits up to `deadline` for CameraInfo of every sensor and returns copies.
-  // Fails with Unavailable on timeout or once a stop is requested. CameraInfo
-  // survives a restart, so this does not wait for the wrapper to be ready.
+  // Fails with DeadlineExceeded on timeout and with Unavailable once a stop is
+  // requested. CameraInfo survives a restart, so this does not wait for the
+  // wrapper to be ready.
   absl::StatusOr<DescribeData> WaitForCameraInfo(
       absl::Duration deadline) const {
     absl::MutexLock lock(&mutex_);
@@ -185,7 +186,8 @@ class FrameCache {
       return absl::UnavailableError("Adapter stopping");
     }
     if (!ready) {
-      return absl::UnavailableError("CameraInfo not yet received");
+      return absl::DeadlineExceededError(absl::StrCat(
+          "No CameraInfo within ", absl::FormatDuration(deadline)));
     }
     DescribeData data;
     data.left_info = *left_info_;
