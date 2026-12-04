@@ -91,12 +91,12 @@ In the Flowstate Asset Catalog, each camera model has a corresponding hardware d
 
 | Model | Hardware Device Asset ID | `driver_type` |
 |---|---|---|
-| ZED X | `ai.intrinsic.zed_x` | `zed_x` |
-| ZED X Mini | `ai.intrinsic.zed_x_mini` | `zed_x_mini` |
-| ZED X Nano | `ai.intrinsic.zed_x_nano` | `zed_x_nano` |
-| ZED X One GS | `ai.intrinsic.zed_x_one_gs` | `zed_x_one_gs` |
+| ZED X | `ai.intrinsic.stereolabs_zed_x` | `zed_x` |
+| ZED X Mini | `ai.intrinsic.stereolabs_zed_x_mini` | `zed_x_mini` |
+| ZED X Nano | `ai.intrinsic.stereolabs_zed_x_nano` | `zed_x_nano` |
+| ZED X One GS | `ai.intrinsic.stereolabs_zed_x_one_gs` | `zed_x_one_gs` |
 
-Once the `flowstate_zed` container is running on the ZED Box and the matching `ai.intrinsic.zed_x*` hardware device asset is installed on your Flowstate cluster, add the camera hardware device to your workcell and select the camera's discovered decimal serial number (`device_id`, e.g. `92232809`).
+Once the `flowstate_zed` container is running on the ZED Box and the matching `ai.intrinsic.stereolabs_zed_x*` hardware device asset is installed on your Flowstate cluster, add the camera hardware device to your workcell and select the camera's discovered decimal serial number (`device_id`, e.g. `92232809`).
 
 ## Sensors and topics
 
