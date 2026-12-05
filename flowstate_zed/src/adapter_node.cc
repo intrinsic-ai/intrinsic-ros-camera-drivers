@@ -175,7 +175,8 @@ AdapterNode::AdapterNode(const DiscoveredCamera& camera)
           Serial(camera), {}, DriverType(camera.model),
           rclcpp::NodeOptions().use_intra_process_comms(true)),
       camera_(camera),
-      cache_(IsStereo(camera.model)) {
+      cache_(IsStereo(camera.model) ? SensorLayout::kStereo
+                                    : SensorLayout::kMono) {
   DeclareParameters();
   Subscribe();
   CreateFlowstateServices();
@@ -429,7 +430,7 @@ absl::Status AdapterNode::StartWrapper() {
   {
     absl::MutexLock pending_lock(&pending_mutex_);
     wrapper_accepting_sync_ = false;
-    stereo_auto_range_.Reset(settings.auto_exposure);
+    stereo_auto_range_.ResetAutoExposure(settings.auto_exposure);
     auto_range_bound = stereo_auto_range_.bound();
   }
 
@@ -653,10 +654,11 @@ void AdapterNode::ApplyVideoSettingsToWrapper(rclcpp::Node& wrapper,
   AutoRangeBound auto_range_bound = AutoRangeBound::kFull;
   if (IsStereo(camera_.model)) {
     absl::MutexLock pending_lock(&pending_mutex_);
-    auto_range_bound = stereo_auto_range_.Advance(settings.auto_exposure);
+    auto_range_bound =
+        stereo_auto_range_.SetAutoExposure(settings.auto_exposure);
   }
-  const std::vector<rclcpp::Parameter> desired = BuildWrapperVideoParameters(
-      settings, IsStereo(camera_.model), auto_range_bound);
+  const std::vector<rclcpp::Parameter> desired =
+      BuildWrapperVideoParameters(camera_, settings, auto_range_bound);
   try {
     const std::vector<rclcpp::Parameter> changes =
         DiffWrapperParameters(desired, [&wrapper](const std::string& name) {

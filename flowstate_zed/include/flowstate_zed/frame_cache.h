@@ -17,6 +17,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -31,6 +32,12 @@
 #include "sensor_msgs/msg/camera_info.hpp"
 
 namespace flowstate_zed {
+
+// Whether a camera delivers one image per frame or a left and right pair.
+enum class SensorLayout {
+  kMono,
+  kStereo,
+};
 
 // Thread-safe cache for raw camera frames, CameraInfo, restart gating, stereo
 // timestamp matching, and liveness tracking.
@@ -66,9 +73,20 @@ class FrameCache {
     std::optional<SensorFrame> right;
   };
 
-  explicit FrameCache(bool stereo) : stereo_(stereo) {}
+  explicit FrameCache(SensorLayout layout)
+      : stereo_(layout == SensorLayout::kStereo) {}
   FrameCache(const FrameCache&) = delete;
   FrameCache& operator=(const FrameCache&) = delete;
+
+  // Test hook. `hook` runs each time WaitForCameraInfo() or
+  // WaitAndTakeSnapshot() is about to wait, with the cache locked. The cache
+  // stays locked until the wait itself releases it, so a call into the cache
+  // made after `hook` ran finds that waiter blocked. `hook` must not call into
+  // the cache.
+  void SetBeforeWaitHookForTesting(std::function<void()> hook) {
+    absl::MutexLock lock(&mutex_);
+    before_wait_for_testing_ = std::move(hook);
+  }
 
   void OnLeftImage(std::unique_ptr<FrameT> frame, const rclcpp::Time& stamp,
                    SteadyTime received_at) {
@@ -180,6 +198,7 @@ class FrameCache {
       return stop_requested_ ||
              (left_info_ != nullptr && (!stereo_ || right_info_ != nullptr));
     };
+    if (before_wait_for_testing_) before_wait_for_testing_();
     const bool ready =
         mutex_.AwaitWithTimeout(absl::Condition(&has_info), deadline);
     if (stop_requested_) {
@@ -221,6 +240,7 @@ class FrameCache {
                              return right_frame_ && right_info_ &&
                                     left_frame_->stamp == right_frame_->stamp;
                            };
+    if (before_wait_for_testing_) before_wait_for_testing_();
     const bool ready =
         mutex_.AwaitWithTimeout(absl::Condition(&fresh), deadline);
     if (stop_requested_) {
@@ -268,6 +288,7 @@ class FrameCache {
   bool wrapper_ready_ ABSL_GUARDED_BY(mutex_) = false;
   bool restarting_ ABSL_GUARDED_BY(mutex_) = false;
   bool stop_requested_ ABSL_GUARDED_BY(mutex_) = false;
+  std::function<void()> before_wait_for_testing_ ABSL_GUARDED_BY(mutex_);
 };
 
 }  // namespace flowstate_zed

@@ -125,14 +125,29 @@ std::vector<rclcpp::Parameter> StereoExposureParameters(
   return parameters;
 }
 
+// An automatic flag of a mono wrapper and the two range parameters that apply
+// while the flag is true.
+struct MonoAutoRange {
+  absl::string_view flag;
+  absl::string_view range_min;
+  absl::string_view range_max;
+};
+
+constexpr MonoAutoRange kMonoAutoRanges[] = {
+    {"video.auto_exposure", "video.auto_exposure_time_range_min",
+     "video.auto_exposure_time_range_max"},
+    {"video.auto_analog_gain", "video.auto_analog_gain_range_min",
+     "video.auto_analog_gain_range_max"},
+};
+
 }  // namespace
 
-AutoRangeBound StereoAutoRangeState::Advance(bool auto_exposure) {
-  if (!last_auto_exposure_ && auto_exposure) {
+AutoRangeBound StereoAutoRangeState::SetAutoExposure(bool enabled) {
+  if (!last_auto_exposure_ && enabled) {
     bound_ = bound_ == AutoRangeBound::kFull ? AutoRangeBound::kTrimmed
                                              : AutoRangeBound::kFull;
   }
-  last_auto_exposure_ = auto_exposure;
+  last_auto_exposure_ = enabled;
   return bound_;
 }
 
@@ -273,10 +288,10 @@ rcl_interfaces::msg::SetParametersResult ValidateCameraParameters(
 }
 
 std::vector<rclcpp::Parameter> BuildWrapperVideoParameters(
-    const CameraSettings& settings, bool stereo,
+    const DiscoveredCamera& camera, const CameraSettings& settings,
     AutoRangeBound auto_range_bound) {
   std::vector<rclcpp::Parameter> parameters =
-      stereo
+      IsStereo(camera.model)
           ? StereoExposureParameters(settings.auto_exposure, settings.exposure,
                                      settings.gain_mdb, auto_range_bound)
           : MonoExposureParameters(settings.auto_exposure, settings.exposure,
@@ -304,12 +319,31 @@ std::vector<rclcpp::Parameter> BuildWrapperVideoParameters(
 std::vector<rclcpp::Parameter> DiffWrapperParameters(
     absl::Span<const rclcpp::Parameter> desired,
     absl::FunctionRef<rclcpp::ParameterValue(const std::string&)> get_current) {
+  const auto differs = [&get_current](const rclcpp::Parameter& parameter) {
+    return get_current(parameter.get_name()) != parameter.get_parameter_value();
+  };
+  // The range parameters to keep whether or not they differ.
+  std::vector<absl::string_view> kept_ranges;
+  for (const MonoAutoRange& range : kMonoAutoRanges) {
+    const auto flag = std::ranges::find_if(
+        desired, [&range](const rclcpp::Parameter& parameter) {
+          return parameter.get_name() == range.flag;
+        });
+    if (flag != desired.end() && differs(*flag)) {
+      kept_ranges.push_back(range.range_min);
+      kept_ranges.push_back(range.range_max);
+    }
+  }
   std::vector<rclcpp::Parameter> changes;
-  std::ranges::copy_if(desired, std::back_inserter(changes),
-                       [&get_current](const rclcpp::Parameter& parameter) {
-                         return get_current(parameter.get_name()) !=
-                                parameter.get_parameter_value();
-                       });
+  std::ranges::copy_if(
+      desired, std::back_inserter(changes),
+      [&differs, &kept_ranges](const rclcpp::Parameter& parameter) {
+        return differs(parameter) ||
+               std::ranges::any_of(kept_ranges,
+                                   [&parameter](absl::string_view name) {
+                                     return parameter.get_name() == name;
+                                   });
+      });
   return changes;
 }
 
@@ -335,8 +369,7 @@ rclcpp::NodeOptions BuildWrapperOptions(const DiscoveredCamera& camera,
       .append_parameter_override("video.enable_24bit_output", true)
       .append_parameter_override("sensors.publish_imu", false)
       .append_parameter_override("general.publish_status", false);
-  const bool stereo = IsStereo(camera.model);
-  if (stereo) {
+  if (IsStereo(camera.model)) {
     options.append_parameter_override("video.publish_left_right", true)
         .append_parameter_override("video.publish_rgb", false)
         .append_parameter_override("depth.depth_mode", "NONE")
@@ -350,7 +383,7 @@ rclcpp::NodeOptions BuildWrapperOptions(const DiscoveredCamera& camera,
         .append_parameter_override("general.pub_frame_rate", 0.0);
   }
   for (const rclcpp::Parameter& parameter :
-       BuildWrapperVideoParameters(settings, stereo, auto_range_bound)) {
+       BuildWrapperVideoParameters(camera, settings, auto_range_bound)) {
     options.append_parameter_override(parameter.get_name(),
                                       parameter.get_parameter_value());
   }

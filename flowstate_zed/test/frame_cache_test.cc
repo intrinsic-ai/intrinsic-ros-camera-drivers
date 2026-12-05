@@ -28,6 +28,7 @@
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/camera_info.hpp"
@@ -45,6 +46,9 @@ using Cache = FrameCache<FakeFrame>;
 
 constexpr std::chrono::seconds kTimeout(15);
 constexpr std::chrono::seconds kStartupTimeout(60);
+// How long the stop tests let a wait run. A wait that the stop wakes returns
+// long before this.
+constexpr absl::Duration kStopWaitDeadline = absl::Seconds(30);
 
 rclcpp::Time Stamp(int32_t sec) { return rclcpp::Time(sec, 0, RCL_ROS_TIME); }
 
@@ -77,11 +81,12 @@ std::unique_ptr<CameraInfo> MakeInfo(std::string frame_id) {
 // earlier.
 class FrameProducer {
  public:
-  FrameProducer(Cache& cache, int first_id, bool stereo, int right_lag = 0)
-      : thread_([this, &cache, first_id, stereo, right_lag]() {
+  FrameProducer(Cache& cache, int first_id, SensorLayout layout,
+                int right_lag = 0)
+      : thread_([this, &cache, first_id, layout, right_lag]() {
           for (int id = first_id; !stop_; ++id) {
             cache.OnLeftImage(Frame(id), Stamp(id), Steady(id));
-            if (stereo) {
+            if (layout == SensorLayout::kStereo) {
               cache.OnRightImage(Frame(id), Stamp(id - right_lag));
             }
             ++frames_;
@@ -105,7 +110,7 @@ class FrameProducer {
 };
 
 TEST(FrameCacheTest, StartupWaitUsesStartupDeadlineUntilFirstFrame) {
-  Cache cache(/*stereo=*/false);
+  Cache cache(SensorLayout::kMono);
   cache.OnLeftInfo(MakeInfo());
   cache.SetWrapperReady(true);
 
@@ -118,7 +123,7 @@ TEST(FrameCacheTest, StartupWaitUsesStartupDeadlineUntilFirstFrame) {
 }
 
 TEST(FrameCacheTest, MonoSnapshotRejectsAlreadySeenFrame) {
-  Cache cache(/*stereo=*/false);
+  Cache cache(SensorLayout::kMono);
   cache.OnLeftInfo(MakeInfo());
   cache.OnLeftImage(Frame(1), Stamp(1), Steady(1));
   EXPECT_TRUE(cache.HasFirstFrame());
@@ -133,7 +138,7 @@ TEST(FrameCacheTest, MonoSnapshotRejectsAlreadySeenFrame) {
 }
 
 TEST(FrameCacheTest, MonoSnapshotTakesAFrameNewerThanTheLastOneSeen) {
-  Cache cache(/*stereo=*/false);
+  Cache cache(SensorLayout::kMono);
   cache.OnLeftInfo(MakeInfo());
   cache.OnLeftImage(Frame(1), Stamp(1), Steady(1));
   EXPECT_TRUE(cache.HasFirstFrame());
@@ -141,7 +146,7 @@ TEST(FrameCacheTest, MonoSnapshotTakesAFrameNewerThanTheLastOneSeen) {
 
   absl::StatusOr<Cache::SnapshotData> snap;
   {
-    const FrameProducer producer(cache, /*first_id=*/100, /*stereo=*/false);
+    const FrameProducer producer(cache, /*first_id=*/100, SensorLayout::kMono);
     snap = cache.WaitAndTakeSnapshot(absl::Seconds(30), absl::Seconds(30));
   }
 
@@ -156,7 +161,7 @@ TEST(FrameCacheTest, MonoSnapshotTakesAFrameNewerThanTheLastOneSeen) {
 }
 
 TEST(FrameCacheTest, SnapshotStartedBeforeTheWrapperIsReadyWaitsForANewFrame) {
-  Cache cache(/*stereo=*/false);
+  Cache cache(SensorLayout::kMono);
   cache.OnLeftInfo(MakeInfo());
   cache.OnLeftImage(Frame(1), Stamp(1), Steady(1));
 
@@ -189,7 +194,7 @@ TEST(FrameCacheTest, SnapshotStartedBeforeTheWrapperIsReadyWaitsForANewFrame) {
 }
 
 TEST(FrameCacheTest, SnapshotWaitsForTheWrapperToBeReadyDespiteANewFrame) {
-  Cache cache(/*stereo=*/false);
+  Cache cache(SensorLayout::kMono);
   cache.OnLeftInfo(MakeInfo());
 
   std::atomic<bool> started{false};
@@ -219,7 +224,7 @@ TEST(FrameCacheTest, SnapshotWaitsForTheWrapperToBeReadyDespiteANewFrame) {
 }
 
 TEST(FrameCacheTest, MonoFrameWithoutCameraInfoIsNotReturned) {
-  Cache cache(/*stereo=*/false);
+  Cache cache(SensorLayout::kMono);
   cache.OnLeftImage(Frame(1), Stamp(1), Steady(1));
   EXPECT_FALSE(cache.HasFirstFrame());
   cache.SetWrapperReady(true);
@@ -227,7 +232,7 @@ TEST(FrameCacheTest, MonoFrameWithoutCameraInfoIsNotReturned) {
   absl::StatusOr<Cache::SnapshotData> snap;
   int frames_during_wait = 0;
   {
-    const FrameProducer producer(cache, /*first_id=*/100, /*stereo=*/false);
+    const FrameProducer producer(cache, /*first_id=*/100, SensorLayout::kMono);
     const int frames_before = producer.frames();
     snap = cache.WaitAndTakeSnapshot(absl::Milliseconds(50),
                                      absl::Milliseconds(50));
@@ -239,7 +244,7 @@ TEST(FrameCacheTest, MonoFrameWithoutCameraInfoIsNotReturned) {
 }
 
 TEST(FrameCacheTest, StereoPairWithoutRightCameraInfoIsNotReturned) {
-  Cache cache(/*stereo=*/true);
+  Cache cache(SensorLayout::kStereo);
   cache.OnLeftInfo(MakeInfo());
   cache.OnLeftImage(Frame(1), Stamp(1), Steady(1));
   cache.OnRightImage(Frame(1), Stamp(1));
@@ -249,7 +254,8 @@ TEST(FrameCacheTest, StereoPairWithoutRightCameraInfoIsNotReturned) {
   absl::StatusOr<Cache::SnapshotData> snap;
   int frames_during_wait = 0;
   {
-    const FrameProducer producer(cache, /*first_id=*/100, /*stereo=*/true);
+    const FrameProducer producer(cache, /*first_id=*/100,
+                                 SensorLayout::kStereo);
     const int frames_before = producer.frames();
     snap = cache.WaitAndTakeSnapshot(absl::Milliseconds(50),
                                      absl::Milliseconds(50));
@@ -260,7 +266,7 @@ TEST(FrameCacheTest, StereoPairWithoutRightCameraInfoIsNotReturned) {
 }
 
 TEST(FrameCacheTest, BackToBackSnapshotWaitsForANewerFrameAndHandlesClockStep) {
-  Cache cache(/*stereo=*/false);
+  Cache cache(SensorLayout::kMono);
   cache.OnLeftInfo(MakeInfo());
   cache.SetWrapperReady(true);
   // Feed one frame at a time until the snapshot returns, so that no frame
@@ -308,7 +314,7 @@ TEST(FrameCacheTest, BackToBackSnapshotWaitsForANewerFrameAndHandlesClockStep) {
 }
 
 TEST(FrameCacheTest, StereoSnapshotRejectsMismatchedStamps) {
-  Cache cache(/*stereo=*/true);
+  Cache cache(SensorLayout::kStereo);
   cache.OnLeftInfo(MakeInfo());
   cache.OnRightInfo(MakeInfo());
   cache.OnLeftImage(Frame(1), Stamp(10), Steady(10));
@@ -318,7 +324,7 @@ TEST(FrameCacheTest, StereoSnapshotRejectsMismatchedStamps) {
 
   absl::StatusOr<Cache::SnapshotData> snap;
   {
-    const FrameProducer producer(cache, /*first_id=*/100, /*stereo=*/true,
+    const FrameProducer producer(cache, /*first_id=*/100, SensorLayout::kStereo,
                                  /*right_lag=*/1);
     snap = cache.WaitAndTakeSnapshot(absl::Milliseconds(50),
                                      absl::Milliseconds(50));
@@ -328,14 +334,15 @@ TEST(FrameCacheTest, StereoSnapshotRejectsMismatchedStamps) {
 }
 
 TEST(FrameCacheTest, StereoSnapshotReturnsAMatchedPairStampedAlike) {
-  Cache cache(/*stereo=*/true);
+  Cache cache(SensorLayout::kStereo);
   cache.OnLeftInfo(MakeInfo("left_optical"));
   cache.OnRightInfo(MakeInfo("right_optical"));
   cache.SetWrapperReady(true);
 
   absl::StatusOr<Cache::SnapshotData> snap;
   {
-    const FrameProducer producer(cache, /*first_id=*/100, /*stereo=*/true);
+    const FrameProducer producer(cache, /*first_id=*/100,
+                                 SensorLayout::kStereo);
     snap = cache.WaitAndTakeSnapshot(absl::Seconds(30), absl::Seconds(30));
   }
 
@@ -355,7 +362,7 @@ TEST(FrameCacheTest, StereoSnapshotReturnsAMatchedPairStampedAlike) {
 }
 
 TEST(FrameCacheTest, DescribeNeedsBothInfosOfAStereoCamera) {
-  Cache cache(/*stereo=*/true);
+  Cache cache(SensorLayout::kStereo);
   cache.OnLeftInfo(MakeInfo());
   EXPECT_EQ(cache.WaitForCameraInfo(absl::Milliseconds(30)).status().code(),
             absl::StatusCode::kDeadlineExceeded);
@@ -370,7 +377,7 @@ TEST(FrameCacheTest, DescribeNeedsBothInfosOfAStereoCamera) {
 }
 
 TEST(FrameCacheTest, RestartDropsStaleFramesAndPreservesCameraInfo) {
-  Cache cache(/*stereo=*/false);
+  Cache cache(SensorLayout::kMono);
   cache.OnLeftInfo(MakeInfo());
   cache.OnLeftImage(Frame(1), Stamp(10), Steady(10));
   cache.SetWrapperReady(true);
@@ -413,7 +420,7 @@ TEST(FrameCacheTest, RestartDropsStaleFramesAndPreservesCameraInfo) {
   cache.SetWrapperReady(true);
   absl::StatusOr<Cache::SnapshotData> snap;
   {
-    const FrameProducer producer(cache, /*first_id=*/100, /*stereo=*/false);
+    const FrameProducer producer(cache, /*first_id=*/100, SensorLayout::kMono);
     snap = cache.WaitAndTakeSnapshot(absl::Seconds(30), absl::Seconds(30));
   }
   ASSERT_TRUE(snap.ok()) << snap.status();
@@ -421,47 +428,59 @@ TEST(FrameCacheTest, RestartDropsStaleFramesAndPreservesCameraInfo) {
 }
 
 TEST(FrameCacheTest, RequestStopWakesABlockedCameraInfoWait) {
-  Cache cache(/*stereo=*/false);
-  std::future<absl::StatusOr<Cache::DescribeData>> pending = std::async(
-      std::launch::async,
-      [&cache]() { return cache.WaitForCameraInfo(absl::Seconds(30)); });
-  // Nothing can end the wait yet. This also gives it time to block.
-  EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(50)),
-            std::future_status::timeout);
-  EXPECT_FALSE(cache.IsStopRequested());
+  Cache cache(SensorLayout::kMono);
+  absl::Notification about_to_wait;
+  cache.SetBeforeWaitHookForTesting(
+      [&about_to_wait]() { about_to_wait.Notify(); });
+  // RequestStop() needs the cache lock, which the wait gives up only when it
+  // blocks. So the stop finds the wait blocked and has to wake it. If the hook
+  // never ran, the stopper would give up at the deadline and the test fail.
+  std::thread stopper([&cache, &about_to_wait]() {
+    about_to_wait.WaitForNotificationWithTimeout(kStopWaitDeadline);
+    cache.RequestStop();
+  });
 
-  cache.RequestStop();
+  const std::chrono::steady_clock::time_point start =
+      std::chrono::steady_clock::now();
+  const absl::StatusOr<Cache::DescribeData> info =
+      cache.WaitForCameraInfo(kStopWaitDeadline);
+  const absl::Duration waited =
+      absl::FromChrono(std::chrono::steady_clock::now() - start);
+  stopper.join();
 
-  // Well before the 30 s deadline.
-  ASSERT_EQ(pending.wait_for(std::chrono::seconds(10)),
-            std::future_status::ready);
-  const absl::StatusOr<Cache::DescribeData> info = pending.get();
-  // A timeout would be DeadlineExceeded.
+  // A wait that ran into its deadline reports the stop as well, so the status
+  // alone does not show that the stop woke it.
+  EXPECT_LT(waited, kStopWaitDeadline);
   EXPECT_EQ(info.status().code(), absl::StatusCode::kUnavailable);
   EXPECT_EQ(info.status().message(), "Adapter stopping");
   EXPECT_TRUE(cache.IsStopRequested());
 }
 
 TEST(FrameCacheTest, RequestStopWakesABlockedSnapshotWait) {
-  Cache cache(/*stereo=*/false);
-  std::future<absl::StatusOr<Cache::SnapshotData>> pending =
-      std::async(std::launch::async, [&cache]() {
-        return cache.WaitAndTakeSnapshot(absl::Seconds(30), absl::Seconds(30));
-      });
-  EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(50)),
-            std::future_status::timeout);
+  Cache cache(SensorLayout::kMono);
+  absl::Notification about_to_wait;
+  cache.SetBeforeWaitHookForTesting(
+      [&about_to_wait]() { about_to_wait.Notify(); });
+  std::thread stopper([&cache, &about_to_wait]() {
+    about_to_wait.WaitForNotificationWithTimeout(kStopWaitDeadline);
+    cache.RequestStop();
+  });
 
-  cache.RequestStop();
+  const std::chrono::steady_clock::time_point start =
+      std::chrono::steady_clock::now();
+  const absl::StatusOr<Cache::SnapshotData> snap =
+      cache.WaitAndTakeSnapshot(kStopWaitDeadline, kStopWaitDeadline);
+  const absl::Duration waited =
+      absl::FromChrono(std::chrono::steady_clock::now() - start);
+  stopper.join();
 
-  ASSERT_EQ(pending.wait_for(std::chrono::seconds(10)),
-            std::future_status::ready);
-  const absl::StatusOr<Cache::SnapshotData> snap = pending.get();
+  EXPECT_LT(waited, kStopWaitDeadline);
   EXPECT_EQ(snap.status().code(), absl::StatusCode::kUnavailable);
   EXPECT_EQ(snap.status().message(), "Adapter stopping");
 }
 
 TEST(FrameCacheTest, StereoRestartClearsAndDropsRightFrames) {
-  Cache cache(/*stereo=*/true);
+  Cache cache(SensorLayout::kStereo);
   cache.OnLeftInfo(MakeInfo());
   cache.OnRightInfo(MakeInfo());
   cache.OnLeftImage(Frame(1), Stamp(10), Steady(10));
@@ -484,7 +503,7 @@ TEST(FrameCacheTest, StereoRestartClearsAndDropsRightFrames) {
 }
 
 TEST(FrameCacheTest, LivenessClockDetectsSilence) {
-  Cache cache(/*stereo=*/false);
+  Cache cache(SensorLayout::kMono);
   // The clock does not run before it is reset.
   EXPECT_EQ(cache.SilentFor(Steady(1000), kTimeout, kStartupTimeout),
             std::nullopt);
@@ -507,7 +526,7 @@ TEST(FrameCacheTest, LivenessClockDetectsSilence) {
 }
 
 TEST(FrameCacheTest, LivenessClockPausesDuringARestart) {
-  Cache cache(/*stereo=*/false);
+  Cache cache(SensorLayout::kMono);
   cache.ResetLivenessClock(Steady(100));
   cache.OnLeftImage(Frame(1), Stamp(1), Steady(100));
 

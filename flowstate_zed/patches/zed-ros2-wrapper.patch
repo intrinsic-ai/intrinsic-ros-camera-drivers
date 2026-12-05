@@ -41,7 +41,9 @@
 #     again instead of resetting it. Without this, switching to manual and
 #     back to automatic within one grab period, with an unchanged manual
 #     value, raised the analog gain ceiling to 16000 mdB. With a changed
-#     manual value the same quick switch still ends in manual mode.
+#     manual value the same quick switch ends in manual mode unless the caller
+#     sends the range bounds again, which the driver does (see
+#     DiffWrapperParameters()).
 #
 # Apply with `git apply` in a checkout at the commit above. Lines before the
 # first "diff --git" are ignored by `git apply`.

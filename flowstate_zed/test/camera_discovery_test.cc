@@ -430,6 +430,37 @@ TEST(CameraDiscoveryTest, SettleDevicesStopsWhenSleepIsInterrupted) {
   EXPECT_EQ(passes, 1);
 }
 
+TEST(CameraDiscoveryTest, SettleDevicesReportsNothingWhenStoppedDuringReset) {
+  // Shutdown begins inside the reset callback, which reports that no reset
+  // started, so the two cameras of the first pass stay in the fallback. The
+  // wait that follows still completes. Only the check after the loop keeps
+  // those cameras from being reported.
+  bool ok = true;
+  int passes = 0;
+  int reboots = 0;
+  const auto enumerate = [&](int) {
+    ++passes;
+    return DiscoveryPass{{MakeCamera(1), MakeCamera(2)}, true};
+  };
+  const auto reboot = [&]() {
+    ++reboots;
+    ok = false;
+    return false;
+  };
+  const auto sleep = [](std::chrono::milliseconds) { return true; };
+  const auto is_ok = [&]() { return ok; };
+  const std::vector<DiscoveredCamera> result =
+      SettleDevices({.enumerate_pass = enumerate,
+                     .reboot_gmsl = reboot,
+                     .sleep_while_ok = sleep,
+                     .is_ok = is_ok},
+                    kConfig);
+
+  EXPECT_TRUE(result.empty());
+  EXPECT_EQ(passes, 1);
+  EXPECT_EQ(reboots, 1);
+}
+
 TEST(CameraDiscoveryTest, TopicHelpers) {
   const DiscoveredCamera stereo{.serial_number = 92232809,
                                 .model = CameraModel::kZedXNano};

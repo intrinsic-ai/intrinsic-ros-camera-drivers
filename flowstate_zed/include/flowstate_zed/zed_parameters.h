@@ -119,11 +119,11 @@ enum class AutoRangeBound {
 class StereoAutoRangeState {
  public:
   // Records the mode a new wrapper starts in. Does not change bound().
-  void Reset(bool auto_exposure) { last_auto_exposure_ = auto_exposure; }
+  void ResetAutoExposure(bool enabled) { last_auto_exposure_ = enabled; }
 
-  // Records a switch to `auto_exposure` and flips bound() if the switch is
-  // from manual to automatic. Returns bound().
-  AutoRangeBound Advance(bool auto_exposure);
+  // Records a switch of automatic exposure to `enabled` and flips bound() if
+  // the switch is from manual to automatic. Returns bound().
+  AutoRangeBound SetAutoExposure(bool enabled);
 
   // Current upper-bound mode for stereo automatic ranges.
   [[nodiscard]] AutoRangeBound bound() const { return bound_; }
@@ -155,17 +155,25 @@ void DeclareAdapterParameters(rclcpp::Node& node);
 [[nodiscard]] rcl_interfaces::msg::SetParametersResult ValidateCameraParameters(
     absl::Span<const rclcpp::Parameter> parameters);
 
-// Returns the wrapper's `video.*` parameters that put `settings` into effect.
-// A mono wrapper takes exposure and gain as an automatic flag plus a manual
-// value; a stereo wrapper takes them as a range, which is collapsed to
+// Returns the wrapper's `video.*` parameters that put `settings` into effect
+// on `camera`. A mono wrapper takes exposure and gain as an automatic flag plus
+// a manual value; a stereo wrapper takes them as a range, which is collapsed to
 // [x, x] for a manual value. `auto_range_bound` controls whether stereo
 // automatic ranges lower their upper bounds by one unit (see AutoRangeBound)
 // and has no effect on a mono wrapper.
 [[nodiscard]] std::vector<rclcpp::Parameter> BuildWrapperVideoParameters(
-    const CameraSettings& settings, bool stereo,
+    const DiscoveredCamera& camera, const CameraSettings& settings,
     AutoRangeBound auto_range_bound = AutoRangeBound::kFull);
 
-// Filters `desired` to parameters whose values differ from `get_current(name)`.
+// Filters `desired` to the parameters whose values differ from
+// `get_current(name)`.
+//
+// When a mono wrapper's `video.auto_exposure` or `video.auto_analog_gain`
+// changes, the range parameters that `desired` holds for that flag are kept
+// as well, even if they look unchanged. `desired` holds them only while the
+// flag is true. A manual value that the wrapper has not applied yet has
+// already replaced the range the wrapper holds, while its range parameters
+// still show the automatic range.
 [[nodiscard]] std::vector<rclcpp::Parameter> DiffWrapperParameters(
     absl::Span<const rclcpp::Parameter> desired,
     absl::FunctionRef<rclcpp::ParameterValue(const std::string&)> get_current);
