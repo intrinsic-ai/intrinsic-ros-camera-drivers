@@ -17,8 +17,10 @@
 #ifndef FLOWSTATE_ORBBEC_FLOWSTATE_ORBBEC_ADAPTER_NODE_H_
 #define FLOWSTATE_ORBBEC_FLOWSTATE_ORBBEC_ADAPTER_NODE_H_
 
+#include <atomic>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -59,6 +61,7 @@ class AdapterNode : public flowstate_common::BaseAdapterNode {
 
   void InitializeParameters();
   void CreateOrbbecNode();
+  // Must be called with SpawnerNode::s_discovery_mutex held.
   void DestroyOrbbecNode();
   rclcpp::NodeOptions CreateOrbbecNodeOptions(const std::string& serial);
 
@@ -184,8 +187,9 @@ class AdapterNode : public flowstate_common::BaseAdapterNode {
   rclcpp::TimerBase::SharedPtr streaming_timer_;
   rclcpp::TimerBase::SharedPtr initial_snapshot_timer_;
 
-  std::unique_ptr<std::thread> orbbec_thread_;
+  std::atomic<bool> orbbec_stop_requested_{false};
   std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> orbbec_executor_;
+  std::unique_ptr<std::thread> orbbec_thread_;
 };
 
 }  // namespace flowstate_orbbec
