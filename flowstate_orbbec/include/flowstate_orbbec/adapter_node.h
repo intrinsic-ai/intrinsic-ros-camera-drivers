@@ -23,8 +23,10 @@
 #include <thread>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/mutex.h"
 #include "flowstate_common/base_adapter_node.h"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "orbbec_camera/ob_camera_node_driver.h"
@@ -60,10 +62,18 @@ class AdapterNode : public flowstate_common::BaseAdapterNode {
   std::string DepthImageTopic() const;
 
   void InitializeParameters();
-  void CreateOrbbecNode();
-  // Must be called with SpawnerNode::s_discovery_mutex held.
-  void DestroyOrbbecNode();
-  rclcpp::NodeOptions CreateOrbbecNodeOptions(const std::string& serial);
+  void SubscribeToCameraInfos(const rclcpp::SubscriptionOptions& sub_options);
+  void SubscribeToImages(const rclcpp::SubscriptionOptions& sub_options);
+  void CancelMainExecutor();
+  void StopMainExecutor();
+  absl::Status CreateOrbbecNode(
+      const std::vector<rclcpp::Parameter>& pending_parameters = {});
+  void StartOrbbecExecutorThread() ABSL_EXCLUSIVE_LOCKS_REQUIRED(orbbec_mutex_);
+  void StartWarmupSnapshotTimer() ABSL_EXCLUSIVE_LOCKS_REQUIRED(orbbec_mutex_);
+  void DestroyOrbbecNode() ABSL_EXCLUSIVE_LOCKS_REQUIRED(orbbec_mutex_);
+  rclcpp::NodeOptions CreateOrbbecNodeOptions(
+      const std::string& serial,
+      const std::vector<rclcpp::Parameter>& pending_parameters = {});
 
   bool IsRgbEnabled() const;
   bool IsDepthEnabled() const;
@@ -182,11 +192,18 @@ class AdapterNode : public flowstate_common::BaseAdapterNode {
 
   int reboot_count_ = 0;
   double fps_ = 10.0;
+  bool fps_reset_in_current_set_ = false;
   bool streaming_ = false;
   int warmup_snapshot_count_ = 0;
   rclcpp::TimerBase::SharedPtr streaming_timer_;
   rclcpp::TimerBase::SharedPtr initial_snapshot_timer_;
 
+  absl::Mutex main_executor_mutex_;
+  bool main_stop_requested_ ABSL_GUARDED_BY(main_executor_mutex_) = false;
+  std::shared_ptr<rclcpp::executors::MultiThreadedExecutor> main_executor_
+      ABSL_GUARDED_BY(main_executor_mutex_);
+
+  absl::Mutex orbbec_mutex_;
   std::atomic<bool> orbbec_stop_requested_{false};
   std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> orbbec_executor_;
   std::unique_ptr<std::thread> orbbec_thread_;

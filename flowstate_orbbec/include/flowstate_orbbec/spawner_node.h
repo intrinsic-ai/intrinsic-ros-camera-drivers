@@ -17,6 +17,7 @@
 #ifndef FLOWSTATE_ORBBEC_FLOWSTATE_ORBBEC_SPAWNER_NODE_H_
 #define FLOWSTATE_ORBBEC_FLOWSTATE_ORBBEC_SPAWNER_NODE_H_
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -37,6 +38,17 @@ class SpawnerNode : public flowstate_common::BaseSpawnerNode {
   // on the discovery calls, to ensure we are not rebooting a camera while
   // discovering, because this spawner is a singleton object.
   static absl::Mutex s_discovery_mutex;
+  // Non-blocking counter of in-progress camera resets so periodic discovery
+  // skips SDK queryDeviceList() without holding s_discovery_mutex across sleeps.
+  static std::atomic<int> s_active_resets;
+
+  class ScopedResetGuard {
+   public:
+    ScopedResetGuard() { SpawnerNode::s_active_resets.fetch_add(1); }
+    ~ScopedResetGuard() { SpawnerNode::s_active_resets.fetch_sub(1); }
+    ScopedResetGuard(const ScopedResetGuard&) = delete;
+    ScopedResetGuard& operator=(const ScopedResetGuard&) = delete;
+  };
 
  protected:
   std::vector<std::string> GetSerials() override;
@@ -45,6 +57,7 @@ class SpawnerNode : public flowstate_common::BaseSpawnerNode {
 
  private:
   std::shared_ptr<ob::Context> context_;
+  std::vector<std::string> last_known_serials_;
 };
 
 }  // namespace flowstate_orbbec

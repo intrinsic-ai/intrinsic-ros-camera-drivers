@@ -16,11 +16,15 @@
 
 #include <chrono>
 #include <csignal>
+#include <exception>
 #include <memory>
 #include <optional>
+#include <stdexcept>
+#include <thread>
 
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
+#include "absl/synchronization/mutex.h"
 #include "flowstate_orbbec/spawner_node.h"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "opencv2/core.hpp"
@@ -47,6 +51,19 @@ bool HasValidIntrinsics(const sensor_msgs::msg::CameraInfo& info) {
   return info.k[0] > 0.0 && info.k[4] > 0.0;
 }
 
+// OBCameraNodeDriver::init() installs custom non-async-signal-safe crash
+// handlers that allocate heap memory before calling _exit(). When SIGABRT is
+// raised by glibc heap corruption while the malloc arena lock is held, that
+// handler deadlocks permanently instead of terminating the container. Restore
+// default signal handling so fatal crashes exit cleanly and allow Kubernetes
+// to restart the pod.
+void RestoreDefaultSignalHandlers() {
+  std::signal(SIGABRT, SIG_DFL);
+  std::signal(SIGSEGV, SIG_DFL);
+  std::signal(SIGFPE, SIG_DFL);
+  std::signal(SIGILL, SIG_DFL);
+}
+
 }  // namespace
 
 AdapterNode::AdapterNode(const std::string& serial,
@@ -61,7 +78,10 @@ AdapterNode::AdapterNode(const std::string& serial,
   software_trigger_client_ = create_client<std_srvs::srv::SetBool>(
       absl::StrFormat("/orbbec/camera_%s/send_software_trigger", serial_));
 
-  CreateOrbbecNode();
+  const absl::Status create_status = CreateOrbbecNode();
+  if (!create_status.ok()) {
+    throw std::runtime_error(std::string(create_status.message()));
+  }
 
   // Create a TF Listener, which will be used to query extrinsics
   tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
@@ -70,125 +90,8 @@ AdapterNode::AdapterNode(const std::string& serial,
   rclcpp::SubscriptionOptions sub_options;
   sub_options.callback_group = subscription_cb_group_;
 
-  // Subscribe to camera infos (only latch once valid intrinsics arrive so
-  // zeroed startup frames do not permanently drop calibration downstream).
-  color_info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
-      absl::StrFormat("orbbec/camera_%s/color/camera_info", serial_), 2,
-      [this](sensor_msgs::msg::CameraInfo::UniquePtr msg) {
-        if (!HasValidIntrinsics(*msg)) {
-          RCLCPP_WARN_ONCE(
-              this->get_logger(),
-              "Ignoring color CameraInfo with invalid intrinsics "
-              "(fx=%.3f, fy=%.3f); waiting for calibrated CameraInfo",
-              msg->k[0], msg->k[4]);
-          return;
-        }
-        absl::MutexLock lock(&this->mutex_);
-        this->color_camera_info_ = std::move(msg);
-        this->color_info_sub_.reset();
-      },
-      sub_options);
-
-  left_ir_info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
-      absl::StrFormat("orbbec/camera_%s/left_ir/camera_info", serial_), 2,
-      [this](sensor_msgs::msg::CameraInfo::UniquePtr msg) {
-        if (!HasValidIntrinsics(*msg)) {
-          RCLCPP_WARN_ONCE(
-              this->get_logger(),
-              "Ignoring left_ir CameraInfo with invalid intrinsics "
-              "(fx=%.3f, fy=%.3f); waiting for calibrated CameraInfo",
-              msg->k[0], msg->k[4]);
-          return;
-        }
-        absl::MutexLock lock(&this->mutex_);
-        this->left_ir_camera_info_ = std::move(msg);
-        this->left_ir_info_sub_.reset();
-      },
-      sub_options);
-
-  right_ir_info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
-      absl::StrFormat("orbbec/camera_%s/right_ir/camera_info", serial_), 2,
-      [this](sensor_msgs::msg::CameraInfo::UniquePtr msg) {
-        if (!HasValidIntrinsics(*msg)) {
-          RCLCPP_WARN_ONCE(
-              this->get_logger(),
-              "Ignoring right_ir CameraInfo with invalid intrinsics "
-              "(fx=%.3f, fy=%.3f); waiting for calibrated CameraInfo",
-              msg->k[0], msg->k[4]);
-          return;
-        }
-        absl::MutexLock lock(&this->mutex_);
-        this->right_ir_camera_info_ = std::move(msg);
-        this->right_ir_info_sub_.reset();
-      },
-      sub_options);
-
-  depth_info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
-      absl::StrFormat("orbbec/camera_%s/depth/camera_info", serial_), 2,
-      [this](sensor_msgs::msg::CameraInfo::UniquePtr msg) {
-        if (!HasValidIntrinsics(*msg)) {
-          RCLCPP_WARN_ONCE(
-              this->get_logger(),
-              "Ignoring depth CameraInfo with invalid intrinsics "
-              "(fx=%.3f, fy=%.3f); waiting for calibrated CameraInfo",
-              msg->k[0], msg->k[4]);
-          return;
-        }
-        absl::MutexLock lock(&this->mutex_);
-        this->depth_camera_info_ = std::move(msg);
-        this->depth_info_sub_.reset();
-      },
-      sub_options);
-
-  // Subscribe to color image
-  color_image_sub_ = create_subscription<sensor_msgs::msg::Image>(
-      ColorImageTopic(), 5,
-      [this](sensor_msgs::msg::Image::UniquePtr msg) {
-        {
-          absl::MutexLock timeout_lock(&this->timeout_mutex_);
-          this->t_last_color_image_ = this->get_clock()->now();
-        }
-        absl::MutexLock lock(&this->mutex_);
-        this->color_image_ = std::move(msg);
-        this->color_frame_count_++;
-      },
-      sub_options);
-
-  // Subscribe to IR images
-  left_ir_image_sub_ = create_subscription<sensor_msgs::msg::Image>(
-      LeftIrImageTopic(), 5,
-      [this](sensor_msgs::msg::Image::UniquePtr msg) {
-        {
-          absl::MutexLock timeout_lock(&this->timeout_mutex_);
-          this->t_last_left_ir_image_ = this->get_clock()->now();
-        }
-        absl::MutexLock lock(&this->mutex_);
-        this->left_ir_image_ = std::move(msg);
-        this->left_ir_frame_count_++;
-      },
-      sub_options);
-
-  right_ir_image_sub_ = create_subscription<sensor_msgs::msg::Image>(
-      RightIrImageTopic(), 5, [this](sensor_msgs::msg::Image::UniquePtr msg) {
-        {
-          absl::MutexLock timeout_lock(&this->timeout_mutex_);
-          this->t_last_right_ir_image_ = this->get_clock()->now();
-        }
-        absl::MutexLock lock(&this->mutex_);
-        this->right_ir_image_ = std::move(msg);
-        this->right_ir_frame_count_++;
-      }, sub_options);
-
-  depth_image_sub_ = create_subscription<sensor_msgs::msg::Image>(
-      DepthImageTopic(), 5, [this](sensor_msgs::msg::Image::UniquePtr msg) {
-        {
-          absl::MutexLock timeout_lock(&this->timeout_mutex_);
-          this->t_last_depth_image_ = this->get_clock()->now();
-        }
-        absl::MutexLock lock(&this->mutex_);
-        this->depth_image_ = std::move(msg);
-        this->depth_frame_count_++;
-      }, sub_options);
+  SubscribeToCameraInfos(sub_options);
+  SubscribeToImages(sub_options);
 
   // Create Flowstate services
   CreateFlowstateServices();
@@ -197,9 +100,86 @@ AdapterNode::AdapterNode(const std::string& serial,
   StartExecutorThread();
 }
 
+void AdapterNode::SubscribeToCameraInfos(
+    const rclcpp::SubscriptionOptions& sub_options) {
+  auto subscribe_info =
+      [this, &sub_options](
+          const std::string& stream_name,
+          std::unique_ptr<sensor_msgs::msg::CameraInfo>* target_info,
+          rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr*
+              target_sub) {
+        auto warned_invalid = std::make_shared<bool>(false);
+        *target_sub = create_subscription<sensor_msgs::msg::CameraInfo>(
+            absl::StrFormat("orbbec/camera_%s/%s/camera_info", serial_,
+                            stream_name),
+            2,
+            [this, stream_name, target_info, target_sub,
+             warned_invalid](sensor_msgs::msg::CameraInfo::UniquePtr msg) {
+              if (!HasValidIntrinsics(*msg)) {
+                if (!*warned_invalid) {
+                  *warned_invalid = true;
+                  RCLCPP_WARN(
+                      this->get_logger(),
+                      "Ignoring %s CameraInfo with invalid intrinsics "
+                      "(fx=%.3f, fy=%.3f); waiting for calibrated CameraInfo",
+                      stream_name.c_str(), msg->k[0], msg->k[4]);
+                }
+                return;
+              }
+              absl::MutexLock lock(&this->mutex_);
+              *target_info = std::move(msg);
+              target_sub->reset();
+            },
+            sub_options);
+      };
+
+  // Subscribe to camera infos (only latch once valid intrinsics arrive so
+  // zeroed startup frames do not permanently drop calibration downstream).
+  subscribe_info("color", &color_camera_info_, &color_info_sub_);
+  subscribe_info("left_ir", &left_ir_camera_info_, &left_ir_info_sub_);
+  subscribe_info("right_ir", &right_ir_camera_info_, &right_ir_info_sub_);
+  subscribe_info("depth", &depth_camera_info_, &depth_info_sub_);
+}
+
+void AdapterNode::SubscribeToImages(
+    const rclcpp::SubscriptionOptions& sub_options) {
+  auto subscribe_image =
+      [this, &sub_options](
+          const std::string& topic, rclcpp::Time* t_last_image,
+          std::unique_ptr<sensor_msgs::msg::Image>* target_image,
+          uint64_t* frame_count) {
+        return create_subscription<sensor_msgs::msg::Image>(
+            topic, 5,
+            [this, t_last_image, target_image,
+             frame_count](sensor_msgs::msg::Image::UniquePtr msg) {
+              {
+                absl::MutexLock timeout_lock(&this->timeout_mutex_);
+                *t_last_image = this->get_clock()->now();
+              }
+              absl::MutexLock lock(&this->mutex_);
+              *target_image = std::move(msg);
+              (*frame_count)++;
+            },
+            sub_options);
+      };
+
+  color_image_sub_ = subscribe_image(ColorImageTopic(), &t_last_color_image_,
+                                     &color_image_, &color_frame_count_);
+  left_ir_image_sub_ = subscribe_image(LeftIrImageTopic(),
+                                       &t_last_left_ir_image_, &left_ir_image_,
+                                       &left_ir_frame_count_);
+  right_ir_image_sub_ = subscribe_image(
+      RightIrImageTopic(), &t_last_right_ir_image_, &right_ir_image_,
+      &right_ir_frame_count_);
+  depth_image_sub_ = subscribe_image(DepthImageTopic(), &t_last_depth_image_,
+                                     &depth_image_, &depth_frame_count_);
+}
+
 AdapterNode::~AdapterNode() {
   RCLCPP_INFO(get_logger(), "AdapterNode dtor");
-  absl::MutexLock lock(&SpawnerNode::s_discovery_mutex);
+  StopMainExecutor();
+  SpawnerNode::ScopedResetGuard reset_guard;
+  absl::MutexLock lock(&orbbec_mutex_);
   DestroyOrbbecNode();
 }
 
@@ -405,8 +385,10 @@ void AdapterNode::PreSetParametersCallback(
 
 rcl_interfaces::msg::SetParametersResult AdapterNode::SetParametersCallback(
     const std::vector<rclcpp::Parameter>& parameters) {
+  fps_reset_in_current_set_ = false;
   rcl_interfaces::msg::SetParametersResult result;
   result.successful = true;
+  std::optional<double> requested_fps;
   for (const rclcpp::Parameter& parameter : parameters) {
     if (parameter.get_name() == "exposure") {
       if (parameter.as_double() < 0.0001 || parameter.as_double() > 0.1) {
@@ -434,6 +416,38 @@ rcl_interfaces::msg::SetParametersResult AdapterNode::SetParametersCallback(
             "fps must be either 5, 10, 15, or 30, and fit in 1 gigabit/sec.";
         break;
       }
+      requested_fps = parameter.as_double();
+    }
+  }
+
+  if (result.successful && requested_fps.has_value()) {
+    if (fps_ == *requested_fps) {
+      RCLCPP_INFO(get_logger(), "Ignoring identical FPS request: %.1f", fps_);
+    } else {
+      const double previous_fps = fps_;
+      RCLCPP_INFO(get_logger(),
+                  "Resetting camera to change fps from %.1f to %.1f", fps_,
+                  *requested_fps);
+      fps_ = *requested_fps;
+      {
+        absl::MutexLock timeout_lock(&timeout_mutex_);
+        t_last_color_image_ = get_clock()->now();
+        t_last_left_ir_image_ = get_clock()->now();
+        t_last_right_ir_image_ = get_clock()->now();
+        t_last_depth_image_ = get_clock()->now();
+      }
+
+      const absl::Status status = CreateOrbbecNode(parameters);
+      if (!status.ok()) {
+        fps_ = previous_fps;
+        result.successful = false;
+        result.reason = std::string(status.message());
+        // The previous driver was torn down and recreation failed; exit Main()
+        // so the spawner cleans up and respawns a fresh adapter.
+        CancelMainExecutor();
+      } else {
+        fps_reset_in_current_set_ = true;
+      }
     }
   }
   return result;
@@ -443,34 +457,10 @@ rcl_interfaces::msg::SetParametersResult AdapterNode::SetParametersCallback(
 // in this case by forwarding them to the Orbbec Driver node.
 void AdapterNode::PostSetParametersCallback(
     const std::vector<rclcpp::Parameter>& parameters) {
-
-  // First, check if we need to adjust FPS, since that requires a camera reset
-  // If we are resetting the camera, many of the subsequent changes are already
-  // running, so we need to not toggle them again.
-  bool reset_complete_ = false;
-  for (const rclcpp::Parameter& parameter : parameters) {
-    if (parameter.get_name() == "fps") {
-      const double requested_fps = parameter.as_double();
-      if (fps_ == requested_fps) {
-        RCLCPP_INFO(get_logger(), "Ignoring identical FPS request: %.1f", fps_);
-        continue;
-      }
-      RCLCPP_INFO(get_logger(),
-                  "Resetting camera to change fps from %.1f to %.1f", fps_,
-                  requested_fps);
-      fps_ = requested_fps;
-      {
-        absl::MutexLock timeout_lock(&timeout_mutex_);
-        t_last_color_image_ = get_clock()->now();
-        t_last_left_ir_image_ = get_clock()->now();
-        t_last_right_ir_image_ = get_clock()->now();
-        t_last_depth_image_ = get_clock()->now();
-      }
-
-      CreateOrbbecNode();
-      reset_complete_ = true;
-    }
-  }
+  // If SetParametersCallback just reset the camera for an FPS change, stream
+  // enable flags were already applied in CreateOrbbecNodeOptions().
+  const bool reset_complete = fps_reset_in_current_set_;
+  fps_reset_in_current_set_ = false;
 
   // Now, handle everything _other_ than fps
   for (const rclcpp::Parameter& parameter : parameters) {
@@ -511,19 +501,19 @@ void AdapterNode::PostSetParametersCallback(
       CallAsyncSet(set_white_balance_client_, parameter.as_int());
     } else if (parameter.get_name() == "gain") {
       CallAsyncSet(set_gain_client_, parameter.as_int());
-    } else if (parameter.get_name() == "enable_rgb" && !reset_complete_) {
+    } else if (parameter.get_name() == "enable_rgb" && !reset_complete) {
       absl::MutexLock timeout_lock(&timeout_mutex_);
       t_last_color_image_ = get_clock()->now();
       CallAsyncSet(toggle_color_client_, parameter.as_bool());
-    } else if (parameter.get_name() == "enable_left_ir" && !reset_complete_) {
+    } else if (parameter.get_name() == "enable_left_ir" && !reset_complete) {
       absl::MutexLock timeout_lock(&timeout_mutex_);
       t_last_left_ir_image_ = get_clock()->now();
       CallAsyncSet(toggle_left_ir_client_, parameter.as_bool());
-    } else if (parameter.get_name() == "enable_right_ir" && !reset_complete_) {
+    } else if (parameter.get_name() == "enable_right_ir" && !reset_complete) {
       absl::MutexLock timeout_lock(&timeout_mutex_);
       t_last_right_ir_image_ = get_clock()->now();
       CallAsyncSet(toggle_right_ir_client_, parameter.as_bool());
-    } else if (parameter.get_name() == "enable_depth" && !reset_complete_) {
+    } else if (parameter.get_name() == "enable_depth" && !reset_complete) {
       absl::MutexLock timeout_lock(&timeout_mutex_);
       t_last_depth_image_ = get_clock()->now();
       CallAsyncSet(toggle_depth_client_, parameter.as_bool());
@@ -545,6 +535,50 @@ void AdapterNode::PostSetParametersCallback(
   }
 }
 
+void AdapterNode::CancelMainExecutor() {
+  std::shared_ptr<rclcpp::executors::MultiThreadedExecutor> executor;
+  {
+    absl::MutexLock lock(&main_executor_mutex_);
+    main_stop_requested_ = true;
+    executor = main_executor_;
+  }
+  if (executor && rclcpp::ok()) {
+    try {
+      executor->cancel();
+    } catch (const std::exception& e) {
+      RCLCPP_WARN(get_logger(), "Exception cancelling main executor: %s",
+                  e.what());
+    }
+  }
+}
+
+void AdapterNode::StopMainExecutor() {
+  CancelMainExecutor();
+  if (!thread_.joinable() ||
+      thread_.get_id() == std::this_thread::get_id()) {
+    return;
+  }
+  // Retry cancel() until Main() exits, closing the window where cancel() ran
+  // just before executor->spin() set its internal spinning flag.
+  while (!HasExitedThread()) {
+    std::shared_ptr<rclcpp::executors::MultiThreadedExecutor> executor;
+    {
+      absl::MutexLock lock(&main_executor_mutex_);
+      executor = main_executor_;
+    }
+    if (executor && rclcpp::ok()) {
+      try {
+        executor->cancel();
+      } catch (const std::exception& e) {
+        RCLCPP_WARN(get_logger(), "Exception cancelling main executor: %s",
+                    e.what());
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  thread_.join();
+}
+
 absl::Status AdapterNode::Main() {
   RCLCPP_INFO(get_logger(), "AdapterNode::Main()");
   {
@@ -555,77 +589,93 @@ absl::Status AdapterNode::Main() {
     t_last_depth_image_ = get_clock()->now();
   }
   // use 4 threads just to ensure we keep some free
-  rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 4);
-  liveness_timer_ =
-      create_wall_timer(std::chrono::seconds(1), [this, &executor]() {
-        bool should_reboot = false;
-        {
-          absl::MutexLock timeout_lock(&timeout_mutex_);
-          const rclcpp::Time t = get_clock()->now();
+  auto executor = std::make_shared<rclcpp::executors::MultiThreadedExecutor>(
+      rclcpp::ExecutorOptions(), 4);
+  liveness_timer_ = create_wall_timer(std::chrono::seconds(1), [this]() {
+    bool should_reboot = false;
+    {
+      absl::MutexLock timeout_lock(&timeout_mutex_);
+      const rclcpp::Time t = get_clock()->now();
 
-          if (streaming_) {
-            if (IsRgbEnabled() && (t - t_last_color_image_).seconds() > 30.0) {
-              RCLCPP_ERROR(get_logger(),
-                           "No new color image arrived for 30 seconds");
-              should_reboot = true;
-            }
-            if (IsLeftIrEnabled() &&
-                (t - t_last_left_ir_image_).seconds() > 30.0) {
-              RCLCPP_ERROR(get_logger(),
-                           "No new left IR image arrived for 30 seconds");
-              should_reboot = true;
-            }
-            if (IsRightIrEnabled() &&
-                (t - t_last_right_ir_image_).seconds() > 30.0) {
-              RCLCPP_ERROR(get_logger(),
-                           "No new right IR image arrived for 30 seconds");
-              should_reboot = true;
-            }
-            if (IsDepthEnabled() && (t - t_last_depth_image_).seconds() > 30.0) {
-              RCLCPP_ERROR(get_logger(),
-                           "No new depth image arrived for 30 seconds");
-              should_reboot = true;
-            }
-          }
+      if (streaming_) {
+        if (IsRgbEnabled() && (t - t_last_color_image_).seconds() > 30.0) {
+          RCLCPP_ERROR(get_logger(),
+                       "No new color image arrived for 30 seconds");
+          should_reboot = true;
         }
-
-        if (should_reboot) {
-          {
-            absl::MutexLock timeout_lock(&timeout_mutex_);
-            t_last_color_image_ = get_clock()->now();
-            t_last_left_ir_image_ = get_clock()->now();
-            t_last_right_ir_image_ = get_clock()->now();
-            t_last_depth_image_ = get_clock()->now();
-          }
-          if (reboot_count_++ < 1) {
-            // Try to reboot the device
-            absl::MutexLock lock(&SpawnerNode::s_discovery_mutex);
-            rclcpp::Client<std_srvs::srv::Empty>::SharedPtr reboot_client =
-                create_client<std_srvs::srv::Empty>(absl::StrFormat(
-                    "/orbbec/camera_%s/reboot_device", serial_));
-            reboot_client->async_send_request(
-                std::make_shared<std_srvs::srv::Empty::Request>(),
-                [this](
-                    rclcpp::Client<std_srvs::srv::Empty>::SharedFuture future) {
-                  if (future.valid()) {
-                    auto response = future.get();
-                    RCLCPP_INFO(this->get_logger(),
-                                "Received valid future from reboot client");
-                  } else {
-                    RCLCPP_ERROR(
-                        this->get_logger(),
-                        "Did not receive a valid future from reboot client");
-                  }
-                });
-          } else {
-            // Tear down this node. The spawner will re-spawn it soon.
-            executor.cancel();
-          }
+        if (IsLeftIrEnabled() &&
+            (t - t_last_left_ir_image_).seconds() > 30.0) {
+          RCLCPP_ERROR(get_logger(),
+                       "No new left IR image arrived for 30 seconds");
+          should_reboot = true;
         }
-      });
+        if (IsRightIrEnabled() &&
+            (t - t_last_right_ir_image_).seconds() > 30.0) {
+          RCLCPP_ERROR(get_logger(),
+                       "No new right IR image arrived for 30 seconds");
+          should_reboot = true;
+        }
+        if (IsDepthEnabled() && (t - t_last_depth_image_).seconds() > 30.0) {
+          RCLCPP_ERROR(get_logger(),
+                       "No new depth image arrived for 30 seconds");
+          should_reboot = true;
+        }
+      }
+    }
 
-  executor.add_node(this->get_node_base_interface());
-  executor.spin();
+    if (should_reboot) {
+      {
+        absl::MutexLock timeout_lock(&timeout_mutex_);
+        t_last_color_image_ = get_clock()->now();
+        t_last_left_ir_image_ = get_clock()->now();
+        t_last_right_ir_image_ = get_clock()->now();
+        t_last_depth_image_ = get_clock()->now();
+      }
+      if (reboot_count_++ < 1) {
+        // Try to reboot the device
+        absl::MutexLock lock(&SpawnerNode::s_discovery_mutex);
+        rclcpp::Client<std_srvs::srv::Empty>::SharedPtr reboot_client =
+            create_client<std_srvs::srv::Empty>(absl::StrFormat(
+                "/orbbec/camera_%s/reboot_device", serial_));
+        reboot_client->async_send_request(
+            std::make_shared<std_srvs::srv::Empty::Request>(),
+            [this](
+                rclcpp::Client<std_srvs::srv::Empty>::SharedFuture future) {
+              if (future.valid()) {
+                auto response = future.get();
+                RCLCPP_INFO(this->get_logger(),
+                            "Received valid future from reboot client");
+              } else {
+                RCLCPP_ERROR(
+                    this->get_logger(),
+                    "Did not receive a valid future from reboot client");
+              }
+            });
+      } else {
+        // Tear down this node. The spawner will re-spawn it soon.
+        this->CancelMainExecutor();
+      }
+    }
+  });
+
+  executor->add_node(this->get_node_base_interface());
+  {
+    absl::MutexLock lock(&main_executor_mutex_);
+    if (main_stop_requested_) {
+      RCLCPP_INFO(get_logger(),
+                  "Stop requested before spin; exiting AdapterNode::Main()");
+      return absl::OkStatus();
+    }
+    main_executor_ = executor;
+  }
+  executor->spin();
+  {
+    absl::MutexLock lock(&main_executor_mutex_);
+    main_executor_.reset();
+  }
+  if (liveness_timer_) {
+    liveness_timer_->cancel();
+  }
   RCLCPP_INFO(get_logger(), "Exiting AdapterNode::Main()");
   return absl::OkStatus();
 }
@@ -936,8 +986,28 @@ std::string AdapterNode::OrbbecNodeNamespace() {
 }
 
 rclcpp::NodeOptions AdapterNode::CreateOrbbecNodeOptions(
-    const std::string& serial) {
+    const std::string& serial,
+    const std::vector<rclcpp::Parameter>& pending_parameters) {
   const std::string camera_name = std::string("orbbec_") + serial;
+
+  auto get_bool_param = [this, &pending_parameters](const std::string& name,
+                                                    bool default_value) {
+    for (const rclcpp::Parameter& param : pending_parameters) {
+      if (param.get_name() == name &&
+          param.get_type() == rclcpp::ParameterType::PARAMETER_BOOL) {
+        return param.as_bool();
+      }
+    }
+    bool value = default_value;
+    get_parameter<bool>(name, value);
+    return value;
+  };
+
+  const bool rgb_enabled = get_bool_param("enable_rgb", true);
+  const bool depth_enabled = get_bool_param("enable_depth", true);
+  const bool left_ir_enabled = get_bool_param("enable_left_ir", true);
+  const bool right_ir_enabled = get_bool_param("enable_right_ir", true);
+  const bool enable_laser = get_bool_param("enable_laser", true);
 
   rclcpp::NodeOptions options =
       rclcpp::NodeOptions()
@@ -960,7 +1030,7 @@ rclcpp::NodeOptions AdapterNode::CreateOrbbecNodeOptions(
           .append_parameter_override(
               rclcpp::Parameter("enumerate_net_device", true));
 
-  if (IsRgbEnabled()) {
+  if (rgb_enabled) {
     options =
         options
             .append_parameter_override(
@@ -975,7 +1045,7 @@ rclcpp::NodeOptions AdapterNode::CreateOrbbecNodeOptions(
         rclcpp::Parameter("enable_color", false));
   }
 
-  if (IsDepthEnabled()) {
+  if (depth_enabled) {
     options =
         options
             .append_parameter_override(
@@ -986,7 +1056,7 @@ rclcpp::NodeOptions AdapterNode::CreateOrbbecNodeOptions(
         rclcpp::Parameter("enable_depth", false));
   }
 
-  if (IsLeftIrEnabled()) {
+  if (left_ir_enabled) {
     options =
         options
             .append_parameter_override(
@@ -1002,7 +1072,7 @@ rclcpp::NodeOptions AdapterNode::CreateOrbbecNodeOptions(
         rclcpp::Parameter("enable_left_ir", false));
   }
 
-  if (IsRightIrEnabled()) {
+  if (right_ir_enabled) {
     options = options
                   .append_parameter_override(
                       rclcpp::Parameter("right_ir_fps", static_cast<int>(fps_)))
@@ -1019,12 +1089,10 @@ rclcpp::NodeOptions AdapterNode::CreateOrbbecNodeOptions(
         rclcpp::Parameter("enable_right_ir", false));
   }
 
-  bool enable_laser = true;
-  get_parameter<bool>("enable_laser", enable_laser);
   options = options.append_parameter_override(
       rclcpp::Parameter("enable_laser", enable_laser));
 
-  if (IsDepthEnabled() && IsRgbEnabled()) {
+  if (depth_enabled && rgb_enabled) {
     RCLCPP_INFO(get_logger(), "Enabling depth registration");
     // The Gemini 335 hardware cannot handle 1280x800 registration in hardware
     // so we need to explicitly ask it to do software depth registration.
@@ -1065,8 +1133,10 @@ bool AdapterNode::IsRightIrEnabled() const {
   return enable_right_ir;
 }
 
-void AdapterNode::CreateOrbbecNode() {
-  absl::MutexLock lock(&SpawnerNode::s_discovery_mutex);
+absl::Status AdapterNode::CreateOrbbecNode(
+    const std::vector<rclcpp::Parameter>& pending_parameters) {
+  SpawnerNode::ScopedResetGuard reset_guard;
+  absl::MutexLock lock(&orbbec_mutex_);
   RCLCPP_INFO(get_logger(), "Creating OBCameraNodeDriver for %s",
               serial_.c_str());
   const bool was_reset =
@@ -1082,25 +1152,36 @@ void AdapterNode::CreateOrbbecNode() {
     rclcpp::sleep_for(std::chrono::seconds(2));
   }
 
+  const rclcpp::NodeOptions options =
+      CreateOrbbecNodeOptions(serial_, pending_parameters);
   try {
+    absl::MutexLock discovery_lock(&SpawnerNode::s_discovery_mutex);
     orbbec_node_ = std::make_unique<orbbec_camera::OBCameraNodeDriver>(
-        std::string(kOrbbecNodeName), OrbbecNodeNamespace(),
-        CreateOrbbecNodeOptions(serial_));
+        std::string(kOrbbecNodeName), OrbbecNodeNamespace(), options);
+    RestoreDefaultSignalHandlers();
   } catch (const std::exception& e) {
-    RCLCPP_FATAL(get_logger(), "Failed to create OBCameraNodeDriver: %s",
-                 e.what());
-    return;
+    RestoreDefaultSignalHandlers();
+    const std::string msg =
+        absl::StrFormat("Failed to create OBCameraNodeDriver: %s", e.what());
+    RCLCPP_FATAL(get_logger(), "%s", msg.c_str());
+    return absl::InternalError(msg);
   }
 
-  // OBCameraNodeDriver::init() installs custom non-async-signal-safe SIGABRT
-  // and SIGSEGV handlers that allocate heap memory before calling _exit().
-  // When SIGABRT is raised by glibc heap corruption while the malloc arena
-  // lock is held, that handler deadlocks permanently instead of terminating
-  // the container. Restore default signal handling so fatal crashes exit
-  // cleanly and allow Kubernetes to restart the pod.
-  std::signal(SIGABRT, SIG_DFL);
-  std::signal(SIGSEGV, SIG_DFL);
+  StartOrbbecExecutorThread();
 
+  // Keep parameter-triggered reset sleep short enough that the synchronous
+  // set_parameters callback completes within the 10s Zenoh service timeout.
+  const auto startup_wait =
+      was_reset ? std::chrono::seconds(2) : std::chrono::seconds(5);
+  RCLCPP_INFO(get_logger(), "Sleeping %llds to allow Orbbec thread to start",
+              static_cast<long long>(startup_wait.count()));
+  rclcpp::sleep_for(startup_wait);
+
+  StartWarmupSnapshotTimer();
+  return absl::OkStatus();
+}
+
+void AdapterNode::StartOrbbecExecutorThread() {
   orbbec_executor_ =
       std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
   orbbec_executor_->add_node(orbbec_node_->get_node_base_interface());
@@ -1110,15 +1191,10 @@ void AdapterNode::CreateOrbbecNode() {
       this->orbbec_executor_->spin_once(std::chrono::milliseconds(100));
     }
   });
+}
 
-  // Keep parameter-triggered reset sleep short enough that the synchronous
-  // set_parameters callback completes within the 10s Zenoh service timeout.
-  const auto startup_wait =
-      was_reset ? std::chrono::seconds(2) : std::chrono::seconds(5);
-  RCLCPP_INFO(get_logger(), "Sleeping %llds to allow Orbbec thread to start",
-              static_cast<long long>(startup_wait.count()));
-  rclcpp::sleep_for(startup_wait);
-  this->warmup_snapshot_count_ = 0;
+void AdapterNode::StartWarmupSnapshotTimer() {
+  warmup_snapshot_count_ = 0;
   initial_snapshot_timer_ =
       create_wall_timer(std::chrono::milliseconds(500), [this]() {
         absl::StatusOr<snapshot_interfaces::srv::Snapshot::Response> response =
@@ -1166,6 +1242,7 @@ void AdapterNode::DestroyOrbbecNode() {
   }
   if (orbbec_node_) {
     RCLCPP_INFO(get_logger(), "Destroying orbbec_node");
+    absl::MutexLock discovery_lock(&SpawnerNode::s_discovery_mutex);
     orbbec_node_.reset();
   }
 }
