@@ -14,10 +14,13 @@
 
 #include "flowstate_orbbec/spawner_node.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <exception>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "absl/synchronization/mutex.h"
@@ -28,6 +31,7 @@
 namespace flowstate_orbbec {
 
 ABSL_CONST_INIT absl::Mutex SpawnerNode::s_discovery_mutex(absl::kConstInit);
+std::atomic<int> SpawnerNode::s_active_resets{0};
 
 SpawnerNode::SpawnerNode()
     : flowstate_common::BaseSpawnerNode("orbbec_spawner", "orbbec",
@@ -35,7 +39,13 @@ SpawnerNode::SpawnerNode()
       context_(std::make_shared<ob::Context>()) {}
 
 std::vector<std::string> SpawnerNode::GetSerials() {
+  if (s_active_resets.load() > 0) {
+    return last_known_serials_;
+  }
   absl::MutexLock lock(&s_discovery_mutex);
+  if (s_active_resets.load() > 0) {
+    return last_known_serials_;
+  }
   auto list = context_->queryDeviceList();
   std::vector<std::string> serials;
 
@@ -44,6 +54,7 @@ std::vector<std::string> SpawnerNode::GetSerials() {
       serials.push_back(list->serialNumber(i));
     }
   }
+  last_known_serials_ = serials;
   return serials;
 }
 
@@ -51,24 +62,42 @@ std::vector<std::shared_ptr<flowstate_common::BaseAdapterNode>>
 SpawnerNode::SpawnNodes(const std::vector<std::string>& serials) {
   RCLCPP_INFO(get_logger(), "flowstate_orbbec::SpawnerNode::SpawnNodes()");
   std::vector<std::shared_ptr<flowstate_common::BaseAdapterNode>> new_nodes;
+  if (s_active_resets.load() > 0) {
+    return new_nodes;
+  }
   std::shared_ptr<ob::DeviceList> list;
   {
     absl::MutexLock lock(&s_discovery_mutex);
+    if (s_active_resets.load() > 0) {
+      return new_nodes;
+    }
     list = context_->queryDeviceList();
   }
   
   std::unordered_set<std::string> serials_to_spawn(serials.begin(), serials.end());
   
   for (size_t i = 0; i < list->deviceCount(); i++) {
+    if (s_active_resets.load() > 0) {
+      RCLCPP_INFO(
+          get_logger(),
+          "Deferring remaining Orbbec spawns while a camera reset is active");
+      break;
+    }
     std::string current_serial = list->serialNumber(i);
     
     if (serials_to_spawn.count(current_serial)) {
       std::string ip_address = list->getIpAddress(i);
       RCLCPP_INFO(get_logger(), "Spawning Orbbec node: %s at %s", 
                   current_serial.c_str(), ip_address.c_str());
-                  
-      new_nodes.push_back(std::make_shared<AdapterNode>(
-          current_serial, std::vector<std::string>{ip_address}));
+
+      try {
+        new_nodes.push_back(std::make_shared<AdapterNode>(
+            current_serial, std::vector<std::string>{ip_address}));
+      } catch (const std::exception& e) {
+        RCLCPP_ERROR(get_logger(),
+                     "Failed to create AdapterNode for Orbbec %s: %s",
+                     current_serial.c_str(), e.what());
+      }
     }
   }
   return new_nodes;
