@@ -45,6 +45,7 @@ namespace flowstate_orbbec {
 
 class AdapterNode : public flowstate_common::BaseAdapterNode {
  public:
+  // Throws std::runtime_error if initial Orbbec driver creation fails.
   AdapterNode(const std::string& serial,
               const std::vector<std::string>& locators);
   virtual ~AdapterNode();
@@ -205,8 +206,9 @@ class AdapterNode : public flowstate_common::BaseAdapterNode {
 
   absl::Mutex orbbec_mutex_;
   std::atomic<bool> orbbec_stop_requested_{false};
-  std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> orbbec_executor_;
-  std::unique_ptr<std::thread> orbbec_thread_;
+  std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> orbbec_executor_
+      ABSL_GUARDED_BY(orbbec_mutex_);
+  std::unique_ptr<std::thread> orbbec_thread_ ABSL_GUARDED_BY(orbbec_mutex_);
 };
 
 }  // namespace flowstate_orbbec

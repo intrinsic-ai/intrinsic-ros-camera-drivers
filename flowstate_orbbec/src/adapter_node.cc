@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/synchronization/mutex.h"
@@ -83,21 +84,28 @@ AdapterNode::AdapterNode(const std::string& serial,
     throw std::runtime_error(std::string(create_status.message()));
   }
 
-  // Create a TF Listener, which will be used to query extrinsics
-  tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
-  tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+  try {
+    // Create a TF Listener, which will be used to query extrinsics
+    tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
+    tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
 
-  rclcpp::SubscriptionOptions sub_options;
-  sub_options.callback_group = subscription_cb_group_;
+    rclcpp::SubscriptionOptions sub_options;
+    sub_options.callback_group = subscription_cb_group_;
 
-  SubscribeToCameraInfos(sub_options);
-  SubscribeToImages(sub_options);
+    SubscribeToCameraInfos(sub_options);
+    SubscribeToImages(sub_options);
 
-  // Create Flowstate services
-  CreateFlowstateServices();
+    // Create Flowstate services
+    CreateFlowstateServices();
 
-  // Start background executor thread
-  StartExecutorThread();
+    // Start background executor thread
+    StartExecutorThread();
+  } catch (...) {
+    SpawnerNode::ScopedResetGuard reset_guard;
+    absl::MutexLock lock(&orbbec_mutex_);
+    DestroyOrbbecNode();
+    throw;
+  }
 }
 
 void AdapterNode::SubscribeToCameraInfos(
@@ -387,6 +395,14 @@ rcl_interfaces::msg::SetParametersResult AdapterNode::SetParametersCallback(
     const std::vector<rclcpp::Parameter>& parameters) {
   fps_reset_in_current_set_ = false;
   rcl_interfaces::msg::SetParametersResult result;
+  {
+    absl::MutexLock lock(&main_executor_mutex_);
+    if (main_stop_requested_) {
+      result.successful = false;
+      result.reason = "Adapter node is shutting down";
+      return result;
+    }
+  }
   result.successful = true;
   std::optional<double> requested_fps;
   for (const rclcpp::Parameter& parameter : parameters) {
@@ -561,19 +577,7 @@ void AdapterNode::StopMainExecutor() {
   // Retry cancel() until Main() exits, closing the window where cancel() ran
   // just before executor->spin() set its internal spinning flag.
   while (!HasExitedThread()) {
-    std::shared_ptr<rclcpp::executors::MultiThreadedExecutor> executor;
-    {
-      absl::MutexLock lock(&main_executor_mutex_);
-      executor = main_executor_;
-    }
-    if (executor && rclcpp::ok()) {
-      try {
-        executor->cancel();
-      } catch (const std::exception& e) {
-        RCLCPP_WARN(get_logger(), "Exception cancelling main executor: %s",
-                    e.what());
-      }
-    }
+    CancelMainExecutor();
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   thread_.join();
@@ -992,14 +996,14 @@ rclcpp::NodeOptions AdapterNode::CreateOrbbecNodeOptions(
 
   auto get_bool_param = [this, &pending_parameters](const std::string& name,
                                                     bool default_value) {
+    bool value = default_value;
+    get_parameter<bool>(name, value);
     for (const rclcpp::Parameter& param : pending_parameters) {
       if (param.get_name() == name &&
           param.get_type() == rclcpp::ParameterType::PARAMETER_BOOL) {
-        return param.as_bool();
+        value = param.as_bool();
       }
     }
-    bool value = default_value;
-    get_parameter<bool>(name, value);
     return value;
   };
 
@@ -1149,18 +1153,21 @@ absl::Status AdapterNode::CreateOrbbecNode(
     // recreating OBCameraNodeDriver, while staying within RosImageSource's
     // 10s Zenoh set_parameters timeout.
     RCLCPP_INFO(get_logger(), "Waiting 2s before recreating orbbec_node");
-    rclcpp::sleep_for(std::chrono::seconds(2));
+    if (!rclcpp::sleep_for(std::chrono::seconds(2))) {
+      return absl::CancelledError("ROS shutdown during Orbbec reset cooldown");
+    }
   }
 
   const rclcpp::NodeOptions options =
       CreateOrbbecNodeOptions(serial_, pending_parameters);
   try {
     absl::MutexLock discovery_lock(&SpawnerNode::s_discovery_mutex);
+    const absl::Cleanup restore_signals = [] {
+      RestoreDefaultSignalHandlers();
+    };
     orbbec_node_ = std::make_unique<orbbec_camera::OBCameraNodeDriver>(
         std::string(kOrbbecNodeName), OrbbecNodeNamespace(), options);
-    RestoreDefaultSignalHandlers();
   } catch (const std::exception& e) {
-    RestoreDefaultSignalHandlers();
     const std::string msg =
         absl::StrFormat("Failed to create OBCameraNodeDriver: %s", e.what());
     RCLCPP_FATAL(get_logger(), "%s", msg.c_str());
@@ -1175,7 +1182,10 @@ absl::Status AdapterNode::CreateOrbbecNode(
       was_reset ? std::chrono::seconds(2) : std::chrono::seconds(5);
   RCLCPP_INFO(get_logger(), "Sleeping %llds to allow Orbbec thread to start",
               static_cast<long long>(startup_wait.count()));
-  rclcpp::sleep_for(startup_wait);
+  if (!rclcpp::sleep_for(startup_wait)) {
+    DestroyOrbbecNode();
+    return absl::CancelledError("ROS shutdown during Orbbec startup");
+  }
 
   StartWarmupSnapshotTimer();
   return absl::OkStatus();
@@ -1186,9 +1196,10 @@ void AdapterNode::StartOrbbecExecutorThread() {
       std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
   orbbec_executor_->add_node(orbbec_node_->get_node_base_interface());
   orbbec_stop_requested_.store(false);
-  orbbec_thread_ = std::make_unique<std::thread>([this]() {
+  rclcpp::executors::SingleThreadedExecutor* executor = orbbec_executor_.get();
+  orbbec_thread_ = std::make_unique<std::thread>([this, executor]() {
     while (rclcpp::ok() && !this->orbbec_stop_requested_.load()) {
-      this->orbbec_executor_->spin_once(std::chrono::milliseconds(100));
+      executor->spin_once(std::chrono::milliseconds(100));
     }
   });
 }

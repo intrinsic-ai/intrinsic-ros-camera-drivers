@@ -77,6 +77,12 @@ SpawnerNode::SpawnNodes(const std::vector<std::string>& serials) {
   std::unordered_set<std::string> serials_to_spawn(serials.begin(), serials.end());
   
   for (size_t i = 0; i < list->deviceCount(); i++) {
+    if (s_active_resets.load() > 0) {
+      RCLCPP_INFO(
+          get_logger(),
+          "Deferring remaining Orbbec spawns while a camera reset is active");
+      break;
+    }
     std::string current_serial = list->serialNumber(i);
     
     if (serials_to_spawn.count(current_serial)) {

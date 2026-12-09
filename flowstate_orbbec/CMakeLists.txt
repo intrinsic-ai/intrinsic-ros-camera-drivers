@@ -49,6 +49,7 @@ add_library(flowstate_orbbec
 target_compile_definitions(flowstate_orbbec PUBLIC ROS_JAZZY)
 target_link_libraries(flowstate_orbbec
   ${flowstate_camera_common_LIBRARIES}
+  absl::cleanup
   absl::status
   absl::statusor
   absl::synchronization
