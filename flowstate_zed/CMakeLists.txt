@@ -36,6 +36,7 @@ find_package(std_msgs REQUIRED)
 add_library(flowstate_zed_core STATIC
   src/camera_discovery.cc
   src/image_conversion.cc
+  src/stereo_extrinsics.cc
   src/zed_parameters.cc
 )
 target_include_directories(flowstate_zed_core PUBLIC include)
@@ -119,6 +120,9 @@ if(BUILD_TESTING)
 
   ament_add_gtest(frame_cache_test test/frame_cache_test.cc)
   target_link_libraries(frame_cache_test flowstate_zed_core)
+
+  ament_add_gtest(stereo_extrinsics_test test/stereo_extrinsics_test.cc)
+  target_link_libraries(stereo_extrinsics_test flowstate_zed_core)
 endif()
 
 ament_package()

@@ -37,6 +37,7 @@
 #include "absl/types/span.h"
 #include "flowstate_zed/camera_discovery.h"
 #include "flowstate_zed/image_conversion.h"
+#include "flowstate_zed/stereo_extrinsics.h"
 #include "flowstate_zed/zed_parameters.h"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "rcl_interfaces/msg/set_parameters_result.hpp"
@@ -82,8 +83,9 @@ void CancelQuietly(rclcpp::Executor& executor) {
 }
 
 // Opens the stereo camera through the ZED SDK, reads the factory unrectified
-// stereo transform in IMAGE/METER coordinates (right sensor in left sensor's
-// frame), and closes the camera. The camera must not be open elsewhere.
+// stereo transform in IMAGE/METER coordinates, converts it into Flowstate's
+// camera_t_sensor (left_t_right) convention, and closes the camera. The camera
+// must not be open elsewhere.
 absl::StatusOr<geometry_msgs::msg::Transform> ReadRightSensorPose(
     uint32_t serial_number) {
   sl::InitParameters init;
@@ -110,14 +112,27 @@ absl::StatusOr<geometry_msgs::msg::Transform> ReadRightSensorPose(
 
   const sl::Translation translation = transform.getTranslation();
   const sl::Orientation orientation = transform.getOrientation();
+  const absl::StatusOr<RigidTransform> camera_t_right =
+      ZedRawStereoToCameraTSensor({
+          .tx = translation.x,
+          .ty = translation.y,
+          .tz = translation.z,
+          .qx = orientation.x,
+          .qy = orientation.y,
+          .qz = orientation.z,
+          .qw = orientation.w,
+      });
+  if (!camera_t_right.ok()) {
+    return camera_t_right.status();
+  }
   geometry_msgs::msg::Transform pose;
-  pose.translation.x = translation.x;
-  pose.translation.y = translation.y;
-  pose.translation.z = translation.z;
-  pose.rotation.x = orientation.x;
-  pose.rotation.y = orientation.y;
-  pose.rotation.z = orientation.z;
-  pose.rotation.w = orientation.w;
+  pose.translation.x = camera_t_right->tx;
+  pose.translation.y = camera_t_right->ty;
+  pose.translation.z = camera_t_right->tz;
+  pose.rotation.x = camera_t_right->qx;
+  pose.rotation.y = camera_t_right->qy;
+  pose.rotation.z = camera_t_right->qz;
+  pose.rotation.w = camera_t_right->qw;
   return pose;
 }
 
