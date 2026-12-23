@@ -65,6 +65,7 @@ class AdapterNode : public flowstate_common::BaseAdapterNode {
   void InitializeParameters();
   void SubscribeToCameraInfos(const rclcpp::SubscriptionOptions& sub_options);
   void SubscribeToImages(const rclcpp::SubscriptionOptions& sub_options);
+  bool IsMainStopRequested() const ABSL_LOCKS_EXCLUDED(main_executor_mutex_);
   void CancelMainExecutor();
   void StopMainExecutor();
   absl::Status CreateOrbbecNode(
@@ -199,7 +200,7 @@ class AdapterNode : public flowstate_common::BaseAdapterNode {
   rclcpp::TimerBase::SharedPtr streaming_timer_;
   rclcpp::TimerBase::SharedPtr initial_snapshot_timer_;
 
-  absl::Mutex main_executor_mutex_;
+  mutable absl::Mutex main_executor_mutex_;
   bool main_stop_requested_ ABSL_GUARDED_BY(main_executor_mutex_) = false;
   std::shared_ptr<rclcpp::executors::MultiThreadedExecutor> main_executor_
       ABSL_GUARDED_BY(main_executor_mutex_);

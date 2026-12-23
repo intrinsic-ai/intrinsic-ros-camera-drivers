@@ -395,13 +395,10 @@ rcl_interfaces::msg::SetParametersResult AdapterNode::SetParametersCallback(
     const std::vector<rclcpp::Parameter>& parameters) {
   fps_reset_in_current_set_ = false;
   rcl_interfaces::msg::SetParametersResult result;
-  {
-    absl::MutexLock lock(&main_executor_mutex_);
-    if (main_stop_requested_) {
-      result.successful = false;
-      result.reason = "Adapter node is shutting down";
-      return result;
-    }
+  if (IsMainStopRequested()) {
+    result.successful = false;
+    result.reason = "Adapter node is shutting down";
+    return result;
   }
   result.successful = true;
   std::optional<double> requested_fps;
@@ -549,6 +546,11 @@ void AdapterNode::PostSetParametersCallback(
       }
     }
   }
+}
+
+bool AdapterNode::IsMainStopRequested() const {
+  absl::MutexLock lock(&main_executor_mutex_);
+  return main_stop_requested_;
 }
 
 void AdapterNode::CancelMainExecutor() {
@@ -1158,6 +1160,10 @@ absl::Status AdapterNode::CreateOrbbecNode(
     }
   }
 
+  if (IsMainStopRequested()) {
+    return absl::CancelledError("Adapter node is shutting down");
+  }
+
   const rclcpp::NodeOptions options =
       CreateOrbbecNodeOptions(serial_, pending_parameters);
   try {
@@ -1174,20 +1180,37 @@ absl::Status AdapterNode::CreateOrbbecNode(
     return absl::InternalError(msg);
   }
 
-  StartOrbbecExecutorThread();
+  try {
+    StartOrbbecExecutorThread();
 
-  // Keep parameter-triggered reset sleep short enough that the synchronous
-  // set_parameters callback completes within the 10s Zenoh service timeout.
-  const auto startup_wait =
-      was_reset ? std::chrono::seconds(2) : std::chrono::seconds(5);
-  RCLCPP_INFO(get_logger(), "Sleeping %llds to allow Orbbec thread to start",
-              static_cast<long long>(startup_wait.count()));
-  if (!rclcpp::sleep_for(startup_wait)) {
+    // Keep parameter-triggered reset sleep short enough that the synchronous
+    // set_parameters callback completes within the 10s Zenoh service timeout.
+    const auto startup_wait =
+        was_reset ? std::chrono::seconds(2) : std::chrono::seconds(5);
+    RCLCPP_INFO(get_logger(), "Sleeping %llds to allow Orbbec thread to start",
+                static_cast<long long>(startup_wait.count()));
+    if (!rclcpp::sleep_for(startup_wait)) {
+      DestroyOrbbecNode();
+      return absl::CancelledError("ROS shutdown during Orbbec startup");
+    }
+
+    if (IsMainStopRequested()) {
+      DestroyOrbbecNode();
+      return absl::CancelledError("Adapter node is shutting down");
+    }
+
+    StartWarmupSnapshotTimer();
+  } catch (const std::exception& e) {
     DestroyOrbbecNode();
-    return absl::CancelledError("ROS shutdown during Orbbec startup");
+    const std::string msg = absl::StrFormat(
+        "Failed to start Orbbec executor or warmup timer: %s", e.what());
+    RCLCPP_ERROR(get_logger(), "%s", msg.c_str());
+    return absl::InternalError(msg);
+  } catch (...) {
+    DestroyOrbbecNode();
+    throw;
   }
 
-  StartWarmupSnapshotTimer();
   return absl::OkStatus();
 }
 
