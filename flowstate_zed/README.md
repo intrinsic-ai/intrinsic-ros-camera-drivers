@@ -102,7 +102,7 @@ Once the `flowstate_zed` container is running on the ZED Box and the matching `a
 
 * **Stereo (`zed_x`, `zed_x_mini`, `zed_x_nano`):** `Describe` returns two sensors in order:
   1. `left` (sensor id `1`, camera reference frame, identity `camera_t_sensor`) on `/zed/camera_<serial>/zed_node/left/color/raw/image`
-  2. `right` (sensor id `2`, `camera_t_sensor` read once at adapter startup from `calibration_parameters_raw.stereo_transform` in `sl::COORDINATE_SYSTEM::IMAGE` and `sl::UNIT::METER` with self-calibration disabled) on `/zed/camera_<serial>/zed_node/right/color/raw/image`
+  2. `right` (sensor id `2`, `camera_t_sensor` read once at adapter startup from `calibration_parameters_raw.stereo_transform` in `sl::COORDINATE_SYSTEM::IMAGE` and `sl::UNIT::METER` with self-calibration disabled, reconstructed as `right_t_left` with `-|tx|` and inverted into Flowstate's `left_t_right` convention) on `/zed/camera_<serial>/zed_node/right/color/raw/image`
 * **Mono (`zed_x_one_gs`):** `Describe` returns one sensor:
   1. `rgb` (identity `camera_t_sensor`) on `/zed/camera_<serial>/zed_node/rgb/color/raw/image`
 
