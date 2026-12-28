@@ -190,7 +190,7 @@ bool SpawnerNode::EnsureCamerasDiscovered() {
   if (found.empty()) return false;
   absl::MutexLock lock(&nodes_mutex_);
   cameras_ = std::move(found);
-  stream_ports_ = AssignStereoStreamPorts(cameras_);
+  stream_ports_ = AssignStreamPorts(cameras_);
   return true;
 }
 
@@ -246,14 +246,9 @@ void SpawnerNode::UpdateCameras() {
         stream_port = it->second;
       }
     }
-    if (IsStereo(camera.model)) {
-      RCLCPP_INFO(
-          get_logger(), "Spawning adapter for %s camera %s (stream port %d)",
-          DriverType(camera.model).c_str(), serial.c_str(), stream_port);
-    } else {
-      RCLCPP_INFO(get_logger(), "Spawning adapter for %s camera %s",
-                  DriverType(camera.model).c_str(), serial.c_str());
-    }
+    RCLCPP_INFO(get_logger(),
+                "Spawning adapter for %s camera %s (stream port %d)",
+                DriverType(camera.model).c_str(), serial.c_str(), stream_port);
     try {
       std::shared_ptr<AdapterNode> node =
           std::make_shared<AdapterNode>(camera, stream_port);

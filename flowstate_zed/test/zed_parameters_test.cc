@@ -536,9 +536,18 @@ TEST(ZedParametersTest, BuildWrapperOptionsForAMonoCamera) {
   EXPECT_EQ(overrides.count("depth.publish_depth_map"), 0u);
   EXPECT_EQ(overrides.count("depth.publish_point_cloud"), 0u);
   EXPECT_EQ(overrides.count("pos_tracking.pos_tracking_enabled"), 0u);
-  EXPECT_EQ(overrides.count("stream_server.port"), 0u);
-  EXPECT_EQ(overrides.count("stream_server.codec"), 0u);
-  EXPECT_EQ(overrides.count("stream_server.stream_enabled"), 0u);
+  EXPECT_FALSE(overrides.at("stream_server.stream_enabled").get<bool>());
+  EXPECT_EQ(overrides.at("stream_server.codec").get<std::string>(),
+            kStreamServerCodec);
+  EXPECT_EQ(overrides.at("stream_server.port").get<int64_t>(),
+            kStreamServerBasePort);
+  EXPECT_EQ(overrides.at("stream_server.bitrate").get<int64_t>(),
+            kStreamServerBitrateKbps);
+  EXPECT_EQ(overrides.at("stream_server.chunk_size").get<int64_t>(),
+            kStreamServerChunkSizeBytes);
+  EXPECT_EQ(overrides.at("stream_server.gop_size").get<int64_t>(),
+            kStreamServerGopSize);
+  EXPECT_FALSE(overrides.at("stream_server.adaptative_bitrate").get<bool>());
   EXPECT_EQ(overrides.at("video.denoising").get<int64_t>(), 33);
   // The mono form of the exposure settings, with the automatic gain cap.
   EXPECT_TRUE(overrides.at("video.auto_exposure").get<bool>());
@@ -548,27 +557,37 @@ TEST(ZedParametersTest, BuildWrapperOptionsForAMonoCamera) {
 }
 
 TEST(ZedParametersTest, BuildWrapperOptionsPassesExplicitStreamPort) {
-  const rclcpp::NodeOptions options = BuildWrapperOptions(
+  const rclcpp::NodeOptions stereo_options = BuildWrapperOptions(
       StereoCamera(), CameraSettings{}, AutoRangeBound::kFull, 30004);
-  const ParameterMap overrides = ToMap(options.parameter_overrides());
-  EXPECT_EQ(overrides.at("stream_server.port").get<int64_t>(), 30004);
+  EXPECT_EQ(ToMap(stereo_options.parameter_overrides())
+                .at("stream_server.port")
+                .get<int64_t>(),
+            30004);
+  const rclcpp::NodeOptions mono_options = BuildWrapperOptions(
+      MonoCamera(), CameraSettings{}, AutoRangeBound::kFull, 30006);
+  EXPECT_EQ(ToMap(mono_options.parameter_overrides())
+                .at("stream_server.port")
+                .get<int64_t>(),
+            30006);
 }
 
-TEST(ZedParametersTest, AssignStereoStreamPortsOrdersDeterministically) {
-  EXPECT_TRUE(AssignStereoStreamPorts({}).empty());
+TEST(ZedParametersTest, AssignStreamPortsOrdersDeterministically) {
+  EXPECT_TRUE(AssignStreamPorts({}).empty());
 
   const std::vector<DiscoveredCamera> cameras = {
       {.serial_number = 98549318, .model = CameraModel::kZedXNano},
       {.serial_number = 301985430, .model = CameraModel::kZedXOneGs},
       {.serial_number = 91808473, .model = CameraModel::kZedXMini},
       {.serial_number = 98549318, .model = CameraModel::kZedXNano},
+      {.serial_number = 99999999, .model = CameraModel::kUnsupported},
       {.serial_number = 92950336, .model = CameraModel::kZedX},
   };
-  const std::map<uint32_t, int> ports = AssignStereoStreamPorts(cameras);
+  const std::map<uint32_t, int> ports = AssignStreamPorts(cameras);
   EXPECT_EQ(ports, (std::map<uint32_t, int>{
                        {91808473, 30000},
                        {92950336, 30002},
                        {98549318, 30004},
+                       {301985430, 30006},
                    }));
 }
 
