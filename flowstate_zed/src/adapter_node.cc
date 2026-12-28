@@ -185,11 +185,12 @@ absl::StatusOr<ImageSnapshot> BuildImageSnapshot(
 
 }  // namespace
 
-AdapterNode::AdapterNode(const DiscoveredCamera& camera)
+AdapterNode::AdapterNode(const DiscoveredCamera& camera, int stream_port)
     : flowstate_common::BaseAdapterNode(
           Serial(camera), {}, DriverType(camera.model),
           rclcpp::NodeOptions().use_intra_process_comms(true)),
       camera_(camera),
+      stream_port_(stream_port),
       cache_(IsStereo(camera.model) ? SensorLayout::kStereo
                                     : SensorLayout::kMono) {
   DeclareParameters();
@@ -452,7 +453,7 @@ absl::Status AdapterNode::StartWrapper() {
   try {
     wrapper_fps_ = settings.fps;
     const rclcpp::NodeOptions options =
-        BuildWrapperOptions(camera_, settings, auto_range_bound);
+        BuildWrapperOptions(camera_, settings, auto_range_bound, stream_port_);
     auto closed = std::make_shared<absl::Notification>();
     // Notify after the wrapper destructor finishes closing the camera, not when
     // the shared_ptr refcount drops to zero.

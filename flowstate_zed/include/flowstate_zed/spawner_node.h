@@ -16,6 +16,8 @@
 #define FLOWSTATE_ZED_SPAWNER_NODE_H_
 
 #include <chrono>
+#include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -53,6 +55,7 @@ class SpawnerNode final : public rclcpp::Node {
       ABSL_LOCKS_EXCLUDED(nodes_mutex_);
   absl::Mutex nodes_mutex_;
   std::vector<DiscoveredCamera> cameras_ ABSL_GUARDED_BY(nodes_mutex_);
+  std::map<uint32_t, int> stream_ports_ ABSL_GUARDED_BY(nodes_mutex_);
   // The GMSL reset is allowed during the first enumeration only: resetting on
   // every retry would keep restarting a daemon that is still coming up.
   bool enumeration_attempted_ ABSL_GUARDED_BY(nodes_mutex_) = false;

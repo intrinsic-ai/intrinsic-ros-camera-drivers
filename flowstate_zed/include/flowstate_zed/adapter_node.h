@@ -46,7 +46,8 @@ namespace flowstate_zed {
 // SlImageAdapter intra-process pub/sub.
 class AdapterNode final : public flowstate_common::BaseAdapterNode {
  public:
-  explicit AdapterNode(const DiscoveredCamera& camera);
+  explicit AdapterNode(const DiscoveredCamera& camera,
+                       int stream_port = kStreamServerBasePort);
   ~AdapterNode() override;
   AdapterNode(const AdapterNode&) = delete;
   AdapterNode& operator=(const AdapterNode&) = delete;
@@ -102,6 +103,7 @@ class AdapterNode final : public flowstate_common::BaseAdapterNode {
       ABSL_LOCKS_EXCLUDED(pending_mutex_);
 
   const DiscoveredCamera camera_;
+  const int stream_port_;
 
   // Lock order: NodeParameters::mutex_ (inside rclcpp) -> wrapper_mutex_ ->
   // pending_mutex_. `pending_mutex_`, `drain_mutex_`, `failure_mutex_`, and

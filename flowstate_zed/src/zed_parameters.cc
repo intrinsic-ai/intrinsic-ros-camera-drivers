@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -347,9 +348,30 @@ std::vector<rclcpp::Parameter> DiffWrapperParameters(
   return changes;
 }
 
+std::map<uint32_t, int> AssignStereoStreamPorts(
+    absl::Span<const DiscoveredCamera> cameras) {
+  std::vector<uint32_t> serials;
+  serials.reserve(cameras.size());
+  for (const DiscoveredCamera& camera : cameras) {
+    if (IsStereo(camera.model)) {
+      serials.push_back(camera.serial_number);
+    }
+  }
+  std::ranges::sort(serials);
+  serials.erase(std::ranges::unique(serials).begin(), serials.end());
+  std::map<uint32_t, int> ports;
+  int port = kStreamServerBasePort;
+  for (const uint32_t serial : serials) {
+    ports.emplace(serial, port);
+    port += kStreamServerPortStride;
+  }
+  return ports;
+}
+
 rclcpp::NodeOptions BuildWrapperOptions(const DiscoveredCamera& camera,
                                         const CameraSettings& settings,
-                                        AutoRangeBound auto_range_bound) {
+                                        AutoRangeBound auto_range_bound,
+                                        int stream_port) {
   rclcpp::NodeOptions options;
   options.use_intra_process_comms(true)
       .arguments({"--ros-args", "-r",
@@ -380,7 +402,22 @@ rclcpp::NodeOptions BuildWrapperOptions(const DiscoveredCamera& camera,
         .append_parameter_override("general.self_calib", false)
         // 0: publish every frame. The wrapper's own default is 15 Hz at any
         // grab rate.
-        .append_parameter_override("general.pub_frame_rate", 0.0);
+        .append_parameter_override("general.pub_frame_rate", 0.0)
+        // Wrapper stream_server.* parameters are read-only at runtime; pin
+        // distinct per-camera ports and MTU-safe H265 settings while leaving
+        // streaming disabled until `enable_streaming` is called.
+        .append_parameter_override("stream_server.stream_enabled", false)
+        .append_parameter_override("stream_server.codec",
+                                   std::string(kStreamServerCodec))
+        .append_parameter_override("stream_server.port",
+                                   static_cast<int64_t>(stream_port))
+        .append_parameter_override("stream_server.bitrate",
+                                   kStreamServerBitrateKbps)
+        .append_parameter_override("stream_server.chunk_size",
+                                   kStreamServerChunkSizeBytes)
+        .append_parameter_override("stream_server.gop_size",
+                                   kStreamServerGopSize)
+        .append_parameter_override("stream_server.adaptative_bitrate", false);
   }
   for (const rclcpp::Parameter& parameter :
        BuildWrapperVideoParameters(camera, settings, auto_range_bound)) {
