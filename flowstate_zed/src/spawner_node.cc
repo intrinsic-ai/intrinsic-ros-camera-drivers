@@ -26,6 +26,7 @@
 #include "absl/synchronization/mutex.h"
 #include "flowstate_zed/adapter_node.h"
 #include "flowstate_zed/camera_discovery.h"
+#include "flowstate_zed/zed_parameters.h"
 #include "rclcpp/rclcpp.hpp"
 #include "sl/Camera.hpp"
 #include "sl/CameraOne.hpp"
@@ -189,6 +190,7 @@ bool SpawnerNode::EnsureCamerasDiscovered() {
   if (found.empty()) return false;
   absl::MutexLock lock(&nodes_mutex_);
   cameras_ = std::move(found);
+  stream_ports_ = AssignStreamPorts(cameras_);
   return true;
 }
 
@@ -236,10 +238,20 @@ void SpawnerNode::UpdateCameras() {
   for (const DiscoveredCamera& camera : ReapExitedAndCollectMissing()) {
     if (!rclcpp::ok()) return;
     const std::string serial = Serial(camera);
-    RCLCPP_INFO(get_logger(), "Spawning adapter for %s camera %s",
-                DriverType(camera.model).c_str(), serial.c_str());
+    int stream_port = kStreamServerBasePort;
+    {
+      absl::MutexLock lock(&nodes_mutex_);
+      if (const auto it = stream_ports_.find(camera.serial_number);
+          it != stream_ports_.end()) {
+        stream_port = it->second;
+      }
+    }
+    RCLCPP_INFO(get_logger(),
+                "Spawning adapter for %s camera %s (stream port %d)",
+                DriverType(camera.model).c_str(), serial.c_str(), stream_port);
     try {
-      std::shared_ptr<AdapterNode> node = std::make_shared<AdapterNode>(camera);
+      std::shared_ptr<AdapterNode> node =
+          std::make_shared<AdapterNode>(camera, stream_port);
       absl::MutexLock lock(&nodes_mutex_);
       spawned_nodes_.push_back(std::move(node));
     } catch (const std::exception& e) {

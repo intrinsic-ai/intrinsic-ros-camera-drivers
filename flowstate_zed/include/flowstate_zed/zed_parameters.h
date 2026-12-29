@@ -20,6 +20,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -84,6 +85,15 @@ inline constexpr int64_t kDenoisingDefault = 50;
 // shutter time up to 30 ms before raising sensor gain.
 inline constexpr int64_t kManualDigitalGain = 1;
 inline constexpr int64_t kAutoGainMaxMdb = 1500;
+
+// Stream server defaults used when `enable_streaming` is called on a wrapper.
+// Streaming stays off until requested.
+inline constexpr int kStreamServerBasePort = 30000;
+inline constexpr int kStreamServerPortStride = 2;
+inline constexpr absl::string_view kStreamServerCodec = "H265";
+inline constexpr int64_t kStreamServerBitrateKbps = 40000;
+inline constexpr int64_t kStreamServerChunkSizeBytes = 1400;
+inline constexpr int64_t kStreamServerGopSize = 15;
 
 // Atomic snapshot of the adapter's ROS parameters, already converted to the
 // wrapper's units where they differ.
@@ -178,14 +188,23 @@ void DeclareAdapterParameters(rclcpp::Node& node);
     absl::Span<const rclcpp::Parameter> desired,
     absl::FunctionRef<rclcpp::ParameterValue(const std::string&)> get_current);
 
+// Assigns distinct, even stream server ports starting at kStreamServerBasePort
+// (stepping by kStreamServerPortStride) to each supported camera in `cameras`,
+// ordered deterministically by ascending serial_number. Unsupported cameras and
+// duplicate serials are omitted.
+[[nodiscard]] std::map<uint32_t, int> AssignStreamPorts(
+    absl::Span<const DiscoveredCamera> cameras);
+
 // Returns the node options for the wrapper component of `camera`: the
 // namespace `/zed/camera_<serial>` and node name kWrapperNodeName, the fixed
-// capture and publishing configuration, the frame rate `settings.fps`, and
+// capture and publishing configuration, the frame rate `settings.fps`, the
+// read-only `stream_server.*` defaults using `stream_port` (must be even), and
 // the BuildWrapperVideoParameters() values (passing `auto_range_bound` through)
 // as parameter overrides.
 [[nodiscard]] rclcpp::NodeOptions BuildWrapperOptions(
     const DiscoveredCamera& camera, const CameraSettings& settings,
-    AutoRangeBound auto_range_bound = AutoRangeBound::kFull);
+    AutoRangeBound auto_range_bound = AutoRangeBound::kFull,
+    int stream_port = kStreamServerBasePort);
 
 }  // namespace flowstate_zed
 
